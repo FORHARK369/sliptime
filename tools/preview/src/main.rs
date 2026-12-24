@@ -53,13 +53,14 @@ fn main() {
     }
     let ctx = Context::default();
     ctx.set_fonts(theme::fonts());
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
     ctx.set_theme(if dark { Theme::Dark } else { Theme::Light });
     let accent = [0u8, 120, 212];
     let mut sleep = timer::SleepCfg::default();
     sleep.time = 2 * 60 + 1; sleep.enabled = true;
     if scene == "late" { use chrono::Timelike; let n = chrono::Local::now(); sleep.time = ((n.hour() * 60 + n.minute() + 1440 - 95) % 1440) as u32; }
     let h = timer::new(sleep);
-    let mut view = ui::View { h: h.clone(), tab: if scene == "sleep" || scene == "late" { 1 } else { 0 }, cd: [0, 25, 0], sleep, pal: theme::Pal::new(dark, glassy, accent), accent, translucent: true, style: glassy as usize, pinned: scene == "mini-run", full_size: vec2(380.0, 640.0), cycle_cfg: timer::CycleCfg::default(), focus_open: scene == "focus", opacity: std::env::var("PREVIEW_OPACITY").ok().and_then(|v| v.parse().ok()).unwrap_or(if scene == "mini-faint" { 0.06 } else { 0.85 }), big_opacity: 1.0, text_theme: 0, lang: 0, shadow: std::env::var("PREVIEW_SHADOW").map(|v| v != "0").unwrap_or(true), unpass_done: true, pass_paused: false, switch_to: None, opacity_shown: -10.0, passthrough: false, context_menu: false, compact: false, edge_hot: false, ghost: false, typed: String::new(), typed_at: -10.0 };
+    let mut view = ui::View { h: h.clone(), tab: if scene == "sleep" || scene == "late" { 1 } else { 0 }, cd: [0, 25, 0], sleep, pal: theme::Pal::new(dark, glassy, accent), accent, translucent: true, style: glassy as usize, pinned: scene == "mini-run", full_size: vec2(380.0, 640.0), cycle_cfg: timer::CycleCfg::default(), focus_open: scene == "focus", opacity: std::env::var("PREVIEW_OPACITY").ok().and_then(|v| v.parse().ok()).unwrap_or(if scene == "mini-faint" { 0.06 } else { 0.85 }), big_opacity: 1.0, text_theme: 0, lang: 0, shadow: std::env::var("PREVIEW_SHADOW").map(|v| v != "0").unwrap_or(true), unpass_done: true, pass_paused: false, switch_to: None, opacity_shown: -10.0, passthrough: false, context_menu: false, compact: false, edge_hot: false, ghost: false, typed: String::new(), typed_at: -10.0, zoom: 1.0 };
     let total = Duration::from_secs(25 * 60);
     match scene.as_str() {
         "rest" => { let mut g = h.0.lock().unwrap(); g.countdown = timer::Countdown::Running { end: Instant::now() + Duration::from_secs(6 * 60 + 12), total: Duration::from_secs(600) }; g.cycle = Some(timer::Cycle { cfg: timer::CycleCfg::default(), round: 2, phase: timer::Phase::Rest }); }
@@ -98,13 +99,31 @@ fn main() {
         let mut last_shapes = Vec::new();
         let base = LIVE.load(Relaxed);
         let mut after_warm = 0;
+        let resize = std::env::var("PREVIEW_RESIZE").is_ok() && !scene.starts_with("mini");
+        let mut side = atlas;
+        let (mut w, mut hh, mut screen) = (w, hh, screen);
+        let (mut lw, mut lh) = (lw, lh);
         for f in 0..n {
             let t = f as f64 / 60.0;
+            if resize {
+                // a live resize sweep between the base size and about 1.9x
+                let k = 0.5 - 0.5 * (t * 0.9).cos() as f32;
+                lw = (380.0 + 340.0 * k).round();
+                lh = (640.0 + 560.0 * (k * 1.1).min(1.0)).round();
+                w = (lw * ppp) as usize;
+                hh = (lh * ppp) as usize;
+                let z = chrome::content_zoom(vec2(lw, lh));
+                if z != view.zoom { view.zoom = z; ctx.set_zoom_factor(z); side = if side == atlas { atlas - 1 } else { atlas }; }
+                dmg.invalidate();
+            }
+            let zf = ctx.zoom_factor();
+            screen = Rect::from_min_size(Pos2::ZERO, vec2(lw, lh) / zf);
+            let _ = screen;
             let x = lw * 0.5 + (lw * 0.45) * (t * 1.7).sin() as f32;
             let y = lh * 0.5 + (lh * 0.45) * (t * 0.63).sin() as f32;
-            let q = pos2(x, y);
+            let q = pos2(x, y) / zf;
             let down = (f / 20) % 3 == 1 && !scene.starts_with("mini");
-            let mut input = RawInput { screen_rect: Some(screen), time: Some(t), max_texture_side: Some(atlas), ..Default::default() };
+            let mut input = RawInput { screen_rect: Some(screen), time: Some(t), max_texture_side: Some(side), ..Default::default() };
             input.events.push(Event::PointerMoved(q));
             if down != prev_down {
                 input.events.push(Event::PointerButton { pos: q, button: PointerButton::Primary, pressed: down, modifiers: Default::default() });
@@ -116,11 +135,13 @@ fn main() {
             if !out.textures_delta.is_empty() { dmg.invalidate(); }
             let shapes = std::mem::take(&mut out.shapes);
             last_shapes = shapes.clone();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(w as f32, hh as f32) / out.pixels_per_point);
             match dmg.diff(&shapes, screen) {
                 Some(d) => {
                     let sh = damage::touching(shapes, d);
-                    let prims = ctx.tessellate(sh, ppp);
-                    r.paint(w, hh, ppp, &prims, Some(damage::to_px(d, ppp, w, hh)));
+                    let pp = out.pixels_per_point;
+                    let prims = ctx.tessellate(sh, pp);
+                    r.paint(w, hh, pp, &prims, Some(damage::to_px(d, pp, w, hh)));
                     painted += 1;
                 }
                 None => skipped += 1,
@@ -129,9 +150,10 @@ fn main() {
             if f == 120 { after_warm = LIVE.load(Relaxed); }
         }
         let live = LIVE.load(Relaxed);
-        let prims = ctx.tessellate(last_shapes, ppp);
+        let pp = ctx.pixels_per_point();
+        let prims = ctx.tessellate(last_shapes, pp);
         let partial = r.buf.clone();
-        r.paint(w, hh, ppp, &prims, None);
+        r.paint(w, hh, pp, &prims, None);
         let diff = partial.iter().zip(&r.buf).filter(|(a, b)| {
             let d = |s: u32| ((**a >> s) & 0xFF) as i32 - ((**b >> s) & 0xFF) as i32;
             d(0).abs() > 2 || d(8).abs() > 2 || d(16).abs() > 2 || d(24).abs() > 2
@@ -146,11 +168,17 @@ fn main() {
         e.write_header().unwrap().write_image_data(&px).unwrap();
         return;
     }
+    if !scene.starts_with("mini") && !menu_scene && !drops_scene {
+        let z = chrome::content_zoom(vec2(lw, lh));
+        view.zoom = z;
+        ctx.set_zoom_factor(z);
+    }
     let mut last = None;
     for frame in 0..30 {
+        let zf = ctx.zoom_factor();
         let now = if drops_scene { t_end * frame as f64 / 29.0 } else { frame as f64 / 30.0 };
-        let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(lw, lh))), time: Some(now), max_texture_side: Some(atlas), ..Default::default() };
-        if let Some(q) = ptr {
+        let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(lw, lh) / zf)), time: Some(now), max_texture_side: Some(atlas), ..Default::default() };
+        if let Some(q) = ptr.map(|q| q / zf) {
             input.events.push(Event::PointerMoved(q));
             if down && frame == 12 {
                 input.events.push(Event::PointerButton { pos: q, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
@@ -164,7 +192,7 @@ fn main() {
     }
     let (w, hh) = ((lw * ppp) as usize, (lh * ppp) as usize);
     let t0 = Instant::now();
-    r.paint(w, hh, ppp, &last.unwrap(), None);
+    r.paint(w, hh, ctx.pixels_per_point(), &last.unwrap(), None);
     eprintln!("paint {}x{}: {:?}", w, hh, t0.elapsed());
     let px = raster::to_rgba(&r.buf);
     let f = std::fs::File::create(&out).unwrap();

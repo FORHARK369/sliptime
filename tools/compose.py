@@ -8,18 +8,28 @@ W, H = 4500, 1560
 def wallpaper():
     img = Image.new("RGB", (W // 8, H // 8))
     px = img.load()
+    # calm but coloured desktop: muted teal -> dusty blue -> warm peach (saturation ~40 %),
+    # with a deep blue-teal pool and a pale peach glow, so glass and Mica both have something to show
+    stops = [(0.0, (84, 138, 140)), (0.5, (104, 126, 168)), (1.0, (212, 160, 130))]
+    def ramp(u):
+        u = min(1.0, max(0.0, u))
+        for (u0, c0), (u1, c1) in zip(stops, stops[1:]):
+            if u <= u1:
+                k = (u - u0) / (u1 - u0)
+                k = k * k * (3 - 2 * k)
+                return [c0[i] + (c1[i] - c0[i]) * k for i in range(3)]
+        return list(stops[-1][1])
+    def mix(c, d, k): return [c[i] + (d[i] - c[i]) * k for i in range(3)]
     for y in range(img.height):
         for x in range(img.width):
             s, t = x / img.width, y / img.height
-            def blob(cx, cy, r): return math.exp(-((s - cx) ** 2 + (t - cy) ** 2) / (r * r))
-            # calm, pale desktop: soft gray-blue drifting into warm beige, low saturation
-            b1, b2, b3 = blob(.15, .2, .45), blob(.85, .85, .5), blob(.6, .15, .35)
-            base = (214 + 10 * t, 220 + 4 * t, 228 - 8 * t)
-            r = base[0] - 10 * b1 + 14 * b2 + 4 * b3
-            g = base[1] - 4 * b1 + 8 * b2 + 4 * b3
-            b = base[2] + 6 * b1 - 10 * b2 + 2 * b3
-            px[x, y] = (min(255, int(r)), min(255, int(g)), min(255, int(b)))
-    return img.resize((W, H), Image.BICUBIC).filter(ImageFilter.GaussianBlur(20))
+            def blob(cx, cy, r): return math.exp(-((s - cx) ** 2 * 2.6 + (t - cy) ** 2) / (r * r))
+            c = ramp(0.62 * s + 0.38 * t + 0.06 * math.sin(6.0 * t + 2.0 * s))
+            c = mix(c, (58, 92, 112), 0.45 * blob(.30, .80, .42))
+            c = mix(c, (232, 196, 170), 0.35 * blob(.80, .18, .38))
+            c = mix(c, (176, 134, 150), 0.25 * blob(.55, .55, .30))
+            px[x, y] = tuple(max(0, min(255, int(v))) for v in c)
+    return img.resize((W, H), Image.BICUBIC).filter(ImageFilter.GaussianBlur(28))
 
 def render(dark, scene, glass):
     path = f"/tmp/cmp-{dark}-{scene}-{glass}.png"

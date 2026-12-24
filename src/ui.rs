@@ -72,6 +72,8 @@ pub struct View {
     /// digits typed on the idle countdown (minutes), and when
     pub typed: String,
     pub typed_at: f64,
+    /// content scale of the full window (egui zoom factor, set by the shell)
+    pub zoom: f32,
 }
 
 impl View {
@@ -127,7 +129,9 @@ impl View {
     pub fn draw(&mut self, ui: &mut Ui) -> String {
         let pal = self.pal;
         let full = ui.max_rect();
-        let compact = full.height() < 560.0 || full.width() < 330.0;
+        // layout points are zoomed in the full window; the mode is decided on real size
+        let z = self.zoom.max(1.0);
+        let compact = full.height() * z < 560.0 || full.width() * z < 330.0;
         if ui.input(|i| i.pointer.secondary_clicked()) {
             self.context_menu = true;
         }
@@ -152,15 +156,19 @@ impl View {
             self.sync_shared();
             return self.window_title();
         }
-        self.full_size = full.size();
+        self.full_size = full.size() * z;
         // empty space drags the window, like a title bar (controls drawn later sit on top)
         let bg = ui.interact(full, egui::Id::new("bg-drag"), egui::Sense::click_and_drag());
         if bg.drag_started_by(egui::PointerButton::Primary) && ui.input(|i| i.pointer.primary_down()) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
-        let tb = Rect::from_min_size(full.min, Vec2::new(full.width(), crate::chrome::TITLE_H));
+        // the title bar keeps its real size whatever the zoom
+        let tb = Rect::from_min_size(full.min, Vec2::new(full.width(), crate::chrome::TITLE_H / z));
         self.title_bar(ui, tb);
-        let full = Rect::from_min_max(Pos2::new(full.left(), tb.bottom()), full.max);
+        // the page is laid out at its base size and centred in what is left
+        let rest = Rect::from_min_max(Pos2::new(full.left(), tb.bottom()), full.max);
+        let base = crate::chrome::CONTENT_SIZE;
+        let full = Rect::from_center_size(rest.center(), Vec2::new(rest.width().min(base.x), rest.height().min(base.y)));
 
         // tabs
         let seg_w = 200.0;
@@ -189,11 +197,12 @@ impl View {
             return;
         }
         let p = ui.painter();
-        let w = crate::chrome::BAND;
+        let k = 1.0 / self.zoom.max(1.0);
+        let w = crate::chrome::BAND * k;
         let tint = if self.pal.dark { Color32::from_white_alpha((16.0 * k) as u8) } else { Color32::from_black_alpha((12.0 * k) as u8) };
-        p.rect_stroke(r.shrink(w * 0.5), 8, egui::Stroke::new(w, tint), egui::StrokeKind::Middle);
+        p.rect_stroke(r.shrink(w * 0.5), (8.0 * k) as u8, egui::Stroke::new(w, tint), egui::StrokeKind::Middle);
         let line = if self.pal.dark { Color32::from_white_alpha((40.0 * k) as u8) } else { Color32::from_black_alpha((34.0 * k) as u8) };
-        p.rect_stroke(r.shrink(0.5), 8, egui::Stroke::new(1.0, line), egui::StrokeKind::Inside);
+        p.rect_stroke(r.shrink(0.5 * k), (8.0 * k) as u8, egui::Stroke::new(k, line), egui::StrokeKind::Inside);
     }
 
     /// Typing digits on the idle countdown sets minutes directly (90 -> 1:30:00).

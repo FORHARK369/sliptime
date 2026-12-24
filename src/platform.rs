@@ -39,7 +39,11 @@ mod imp {
     }
 
     /// Without WS_SYSMENU, DWM stops drawing its own caption buttons under our client area.
-    pub fn strip_caption(hwnd: isize) {
+    /// `bare` (the mini clock) also drops WS_CAPTION and keeps non-client rendering off: a
+    /// captioned or sizable window otherwise gets the large system drop shadow, and Windows
+    /// turns it back on whenever the style is rewritten (winit does that on level changes).
+    /// WS_THICKFRAME stays: the system resize loop (SC_SIZE) refuses windows without it.
+    pub fn strip_caption(hwnd: isize, bare: bool) {
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         if hwnd == 0 {
             return;
@@ -47,12 +51,27 @@ mod imp {
         unsafe {
             let h = hwnd as HWND;
             let st = GetWindowLongPtrW(h, GWL_STYLE);
-            let want = st & !((WS_SYSMENU | WS_MAXIMIZEBOX) as isize);
+            let mut want = st & !((WS_SYSMENU | WS_MAXIMIZEBOX) as isize);
+            if bare {
+                want &= !(WS_CAPTION as isize);
+            } else {
+                want |= WS_CAPTION as isize;
+            }
             if want != st {
                 SetWindowLongPtrW(h, GWL_STYLE, want);
+                if bare {
+                    set_nc_rendering(h, false);
+                }
                 SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
             }
         }
+    }
+
+    /// Non-client rendering by DWM: frame, border, rounded corners and the drop shadow.
+    /// Off, the window is exactly its own pixels.
+    unsafe fn set_nc_rendering(h: HWND, on: bool) {
+        let policy: i32 = if on { DWMNCRP_ENABLED } else { DWMNCRP_DISABLED };
+        DwmSetWindowAttribute(h, DWMWA_NCRENDERING_POLICY as u32, &policy as *const _ as _, 4);
     }
 
     /// `passthrough`: clicks go to whatever is under the window.
@@ -265,6 +284,75 @@ mod imp {
         }
     }
 
+    /// Mean linear luminance (0..1) of what is on screen in a thin ring just outside the
+    /// window: the best guess of what shows through a translucent mini clock. None when no
+    /// part of the ring is on a screen.
+    pub fn backdrop_luma(hwnd: isize) -> Option<f32> {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        const GAP: i32 = 2;
+        const RING: i32 = 4;
+        let (l, t, r, b) = window_rect(hwnd);
+        if r <= l || b <= t {
+            return None;
+        }
+        unsafe {
+            let (vx, vy) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+            let (vr, vb) = (vx + GetSystemMetrics(SM_CXVIRTUALSCREEN), vy + GetSystemMetrics(SM_CYVIRTUALSCREEN));
+            let o = GAP + RING;
+            let (cl, ct, cr, cb) = ((l - o).max(vx), (t - o).max(vy), (r + o).min(vr), (b + o).min(vb));
+            let (w, h) = (cr - cl, cb - ct);
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            let screen = GetDC(std::ptr::null_mut());
+            let mem = CreateCompatibleDC(screen);
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = w;
+            bi.bmiHeader.biHeight = -h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB as u32;
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            let mut out = None;
+            if !bmp.is_null() && !bits.is_null() {
+                let old = SelectObject(mem, bmp as _);
+                if BitBlt(mem, 0, 0, w, h, screen, cl, ct, SRCCOPY) != 0 {
+                    let px = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
+                    let lin = |c: u32| {
+                        let v = (c & 0xFF) as f32 / 255.0;
+                        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+                    };
+                    let (mut sum, mut n) = (0.0f32, 0u32);
+                    for y in (0..h).step_by(2) {
+                        let sy = ct + y;
+                        for x in (0..w).step_by(2) {
+                            let sx = cl + x;
+                            // only the ring: outside the window, within reach of its edge
+                            let inside = sx >= l - GAP && sx < r + GAP && sy >= t - GAP && sy < b + GAP;
+                            if inside {
+                                continue;
+                            }
+                            let c = px[(y * w + x) as usize];
+                            sum += 0.2126 * lin(c >> 16) + 0.7152 * lin(c >> 8) + 0.0722 * lin(c);
+                            n += 1;
+                        }
+                    }
+                    if n > 0 {
+                        out = Some(sum / n as f32);
+                    }
+                }
+                SelectObject(mem, old);
+                DeleteObject(bmp as _);
+            }
+            DeleteDC(mem);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            out
+        }
+    }
+
     /// Hand idle memory back to the OS: coalesce free heap blocks, then drop the working set.
     pub fn trim_memory() {
         unsafe {
@@ -298,8 +386,9 @@ mod imp {
 
     /// Returns true when a translucent backdrop is active.
     /// kind: 1 = none (the mini clock: it paints its own background and its own light shadow,
-    /// so the system frame, shadow, border and corner clipping are all switched off),
-    /// 2 = Mica, 3 = Acrylic (these need the extended frame and keep the system shadow).
+    /// so non-client rendering is switched off: no system frame, shadow, border or corner
+    /// clipping), 2 = Mica, 3 = Acrylic (these need the extended frame and DWM rendering,
+    /// which brings the standard window shadow with it).
     pub fn apply_backdrop(hwnd: isize, dark: bool, kind: i32) -> bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         if hwnd == 0 {
@@ -308,6 +397,7 @@ mod imp {
         let h = hwnd as HWND;
         let bare = kind == 1;
         unsafe {
+            set_nc_rendering(h, !bare);
             let d: i32 = dark as i32;
             DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &d as *const _ as _, 4);
             let m = if bare { 0 } else { -1 };
@@ -450,7 +540,7 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     pub fn present(_h: isize, _w: usize, _hh: usize, _b: &[u32]) {}
-    pub fn strip_caption(_h: isize) {}
+    pub fn strip_caption(_h: isize, _bare: bool) {}
     pub fn set_layer(_h: isize, _on: bool, _a: u8) {}
     pub fn system_zh() -> bool {
         true
@@ -465,6 +555,9 @@ mod imp {
         (0, 0, 1920, 1080)
     }
     pub fn trim_memory() {}
+    pub fn backdrop_luma(_h: isize) -> Option<f32> {
+        None
+    }
     pub fn set_wide_band(_on: bool) {}
     pub fn edge_hit(_h: isize, _x: i32, _y: i32) -> u32 {
         super::HT_CLIENT

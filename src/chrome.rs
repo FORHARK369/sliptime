@@ -13,6 +13,21 @@ use std::time::{Duration, Instant};
 
 pub const TITLE_H: f32 = 40.0;
 pub const FULL_SIZE: Vec2 = Vec2::new(380.0, 640.0);
+/// the page below the title bar at zoom 1; a larger window scales it up uniformly
+pub const CONTENT_SIZE: Vec2 = Vec2::new(380.0, 600.0);
+pub const MAX_ZOOM: f32 = 1.75;
+/// zoom moves in steps so text is rasterised at a handful of sizes, not one per resize pixel
+pub const ZOOM_STEP: f32 = 0.05;
+
+/// Content zoom for a full window of `logical` size: the largest step at which the base page
+/// still fits, 1 .. MAX_ZOOM. The mini clock (and the squeezed sizes) stay at 1.
+pub fn content_zoom(logical: Vec2) -> f32 {
+    if logical.y < 560.0 || logical.x < 330.0 {
+        return 1.0;
+    }
+    let fit = (logical.x / CONTENT_SIZE.x).min((logical.y - TITLE_H) / CONTENT_SIZE.y);
+    ((fit / ZOOM_STEP + 1e-3).floor() * ZOOM_STEP).clamp(1.0, MAX_ZOOM)
+}
 pub const MINI_SIZE: Vec2 = Vec2::new(176.0, 78.0);
 /// room around the mini clock for its own soft shadow (logical px)
 pub const SHADOW_PAD: f32 = 5.0;
@@ -34,58 +49,59 @@ pub enum Glyph {
     Close,
 }
 
-fn glyph(p: &egui::Painter, c: Pos2, g: Glyph, col: Color32, on: bool, accent: Color32) {
-    let s = Stroke::new(1.3, col);
+fn glyph(p: &egui::Painter, c: Pos2, g: Glyph, col: Color32, on: bool, accent: Color32, k: f32) {
+    let s = Stroke::new(1.3 * k, col);
+    let v = |x: f32, y: f32| Vec2::new(x * k, y * k);
     match g {
         Glyph::Pin => {
             // an upright pushpin: cap, tapered body, collar, needle
             let col_on = if on { accent } else { col };
-            let st = Stroke::new(1.2, col_on);
-            let top = c.y - 6.5;
-            let collar = c.y + 1.5;
+            let st = Stroke::new(1.2 * k, col_on);
+            let top = c.y - 6.5 * k;
+            let collar = c.y + 1.5 * k;
             let body = vec![
-                Pos2::new(c.x - 2.6, top),
-                Pos2::new(c.x + 2.6, top),
-                Pos2::new(c.x + 3.4, collar),
-                Pos2::new(c.x - 3.4, collar),
+                Pos2::new(c.x - 2.6 * k, top),
+                Pos2::new(c.x + 2.6 * k, top),
+                Pos2::new(c.x + 3.4 * k, collar),
+                Pos2::new(c.x - 3.4 * k, collar),
             ];
             if on {
                 p.add(Shape::convex_polygon(body, col_on, Stroke::NONE));
             } else {
                 p.add(Shape::closed_line(body, st));
             }
-            p.line_segment([Pos2::new(c.x - 4.0, top), Pos2::new(c.x + 4.0, top)], st);
-            p.line_segment([Pos2::new(c.x - 5.2, collar), Pos2::new(c.x + 5.2, collar)], st);
-            p.line_segment([Pos2::new(c.x, collar), Pos2::new(c.x, c.y + 7.0)], st);
+            p.line_segment([Pos2::new(c.x - 4.0 * k, top), Pos2::new(c.x + 4.0 * k, top)], st);
+            p.line_segment([Pos2::new(c.x - 5.2 * k, collar), Pos2::new(c.x + 5.2 * k, collar)], st);
+            p.line_segment([Pos2::new(c.x, collar), Pos2::new(c.x, c.y + 7.0 * k)], st);
         }
         Glyph::Shrink => {
             // two corners pointing inwards
             for (sx, sy) in [(-1.0, -1.0), (1.0, 1.0)] {
-                let corner = c + Vec2::new(sx * 1.5, sy * 1.5);
-                p.line_segment([corner, corner + Vec2::new(sx * 4.0, 0.0)], s);
-                p.line_segment([corner, corner + Vec2::new(0.0, sy * 4.0)], s);
+                let corner = c + v(sx * 1.5, sy * 1.5);
+                p.line_segment([corner, corner + v(sx * 4.0, 0.0)], s);
+                p.line_segment([corner, corner + v(0.0, sy * 4.0)], s);
             }
             let _ = Pos2::ZERO;
         }
         Glyph::Expand => {
             for (sx, sy) in [(-1.0, -1.0), (1.0, 1.0)] {
-                let corner = c + Vec2::new(sx * 5.5, sy * 5.5);
-                p.line_segment([corner, corner - Vec2::new(sx * 4.0, 0.0)], s);
-                p.line_segment([corner, corner - Vec2::new(0.0, sy * 4.0)], s);
+                let corner = c + v(sx * 5.5, sy * 5.5);
+                p.line_segment([corner, corner - v(sx * 4.0, 0.0)], s);
+                p.line_segment([corner, corner - v(0.0, sy * 4.0)], s);
             }
         }
         Glyph::Minimize => {
-            p.line_segment([c + Vec2::new(-5.0, 0.0), c + Vec2::new(5.0, 0.0)], s);
+            p.line_segment([c + v(-5.0, 0.0), c + v(5.0, 0.0)], s);
         }
         Glyph::Close => {
-            p.line_segment([c + Vec2::new(-4.5, -4.5), c + Vec2::new(4.5, 4.5)], s);
-            p.line_segment([c + Vec2::new(4.5, -4.5), c + Vec2::new(-4.5, 4.5)], s);
+            p.line_segment([c + v(-4.5, -4.5), c + v(4.5, 4.5)], s);
+            p.line_segment([c + v(4.5, -4.5), c + v(-4.5, 4.5)], s);
         }
     }
 }
 
 /// A flat caption button. Returns true when clicked.
-fn cap_button(ui: &mut Ui, pal: &Pal, rect: Rect, g: Glyph, on: bool, alpha: f32) -> bool {
+fn cap_button(ui: &mut Ui, pal: &Pal, rect: Rect, g: Glyph, on: bool, alpha: f32, k: f32) -> bool {
     let resp = ui.interact(rect, Id::new(("cap", g as u8, rect.left() as i32)), Sense::click());
     let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
     let p = ui.painter();
@@ -97,31 +113,46 @@ fn cap_button(ui: &mut Ui, pal: &Pal, rect: Rect, g: Glyph, on: bool, alpha: f32
         } else {
             Color32::from_black_alpha((12.0 * h) as u8)
         };
-        let r = rect.shrink2(Vec2::new(3.0, 6.0));
+        let r = rect.shrink2(Vec2::new(3.0 * k, 6.0 * k));
         if pal.glass {
-            let pts = glass::rrect_points(r, 7.0);
+            let pts = glass::rrect_points(r, 7.0 * k);
             glass::fill_vgrad(p, &pts, bg, bg.gamma_multiply(0.4));
-            glass::rim(p, &pts, r.center(), 1.0, Color32::from_white_alpha((60.0 * h) as u8), Color32::TRANSPARENT);
+            glass::rim(p, &pts, r.center(), k, Color32::from_white_alpha((60.0 * h) as u8), Color32::TRANSPARENT);
         } else {
-            p.rect_filled(r, CornerRadius::same(5), bg);
+            p.rect_filled(r, CornerRadius::same((5.0 * k).round() as u8), bg);
         }
     }
     let base = if g == Glyph::Close && h > 0.5 && !pal.glass { Color32::WHITE } else { lerp_color(pal.text2, pal.text, h) };
-    glyph(p, rect.center(), g, base.gamma_multiply(alpha), on, pal.accent);
+    glyph(p, rect.center(), g, base.gamma_multiply(alpha), on, pal.accent, k);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Default);
     }
     resp.clicked()
 }
 
-fn logo(p: &egui::Painter, c: Pos2, r: f32, col: Color32, accent: Color32) {
+fn logo(p: &egui::Painter, c: Pos2, r: f32, col: Color32, accent: Color32, k: f32) {
     // a tiny dial: ring, one hand, accent tip
-    p.circle_stroke(c, r, Stroke::new(1.4, col));
-    p.line_segment([c, c + Vec2::new(0.0, -r * 0.62)], Stroke::new(1.4, col));
-    p.line_segment([c, c + Vec2::new(r * 0.45, r * 0.2)], Stroke::new(1.4, accent));
+    let w = 1.4 * k;
+    p.circle_stroke(c, r, Stroke::new(w, col));
+    p.line_segment([c, c + Vec2::new(0.0, -r * 0.62)], Stroke::new(w, col));
+    p.line_segment([c, c + Vec2::new(r * 0.45, r * 0.2)], Stroke::new(w, accent));
 }
 
 impl View {
+    /// Mini clock's night line: time until bedtime, or, inside the night, the sleep still left.
+    fn sleep_line(&self) -> String {
+        let s = self.sleep;
+        let n = Local::now().naive_local();
+        let until_m = ((next_at(s.bed(), n) - n).num_seconds() + 59) / 60;
+        let past = 1440 - until_m;
+        if past > 0 && past < s.dur as i64 {
+            let left = s.dur as i64 - past;
+            format!("{} {}:{:02}", t("还能睡", "Sleep left"), left / 60, left % 60)
+        } else {
+            format!("{} {}:{:02}", t("离睡觉", "Bed in"), until_m / 60, until_m % 60)
+        }
+    }
+
     /// `compact`: the current mode. Each mode keeps its own place and size; the shell restores it.
     pub fn toggle_mini(&mut self, ctx: &egui::Context, compact: bool) {
         self.switch_to = Some(!compact);
@@ -143,30 +174,33 @@ impl View {
         if drag.double_clicked() {
             self.toggle_mini(&ctx, false);
         }
+        // the page below may be zoomed; the bar keeps its real size (k undoes the zoom)
+        let k = tb.height() / TITLE_H;
+        let ppp = ctx.pixels_per_point();
         let p = ui.painter();
-        logo(p, Pos2::new(tb.left() + 20.0, tb.center().y), 6.5, pal.text2, pal.accent);
-        p.text(Pos2::new(tb.left() + 34.0, tb.center().y), Align2::LEFT_CENTER, "SlipTime", theme::regular(12.5), pal.text2);
+        logo(p, Pos2::new(tb.left() + 20.0 * k, tb.center().y), 6.5 * k, pal.text2, pal.accent, k);
+        p.text(Pos2::new(tb.left() + 34.0 * k, tb.center().y), Align2::LEFT_CENTER, "SlipTime", theme::regular(theme::quant(12.5 * k, ppp, 1.0)), pal.text2);
 
-        let w = 44.0;
+        let w = 44.0 * k;
         let mut x = tb.right();
         let next = |x: &mut f32| {
             *x -= w;
-            Rect::from_min_size(Pos2::new(*x, tb.top()), Vec2::new(w, TITLE_H))
+            Rect::from_min_size(Pos2::new(*x, tb.top()), Vec2::new(w, tb.height()))
         };
         let close = next(&mut x);
         let minimize = next(&mut x);
         let shrink = next(&mut x);
         let pin = next(&mut x);
-        if cap_button(ui, &pal, close, Glyph::Close, false, 1.0) {
+        if cap_button(ui, &pal, close, Glyph::Close, false, 1.0, k) {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
-        if cap_button(ui, &pal, minimize, Glyph::Minimize, false, 1.0) {
+        if cap_button(ui, &pal, minimize, Glyph::Minimize, false, 1.0, k) {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         }
-        if cap_button(ui, &pal, shrink, Glyph::Shrink, false, 1.0) {
+        if cap_button(ui, &pal, shrink, Glyph::Shrink, false, 1.0, k) {
             self.toggle_mini(&ctx, false);
         }
-        if cap_button(ui, &pal, pin, Glyph::Pin, self.pinned, 1.0) {
+        if cap_button(ui, &pal, pin, Glyph::Pin, self.pinned, 1.0, k) {
             let on = !self.pinned;
             self.set_pinned(&ctx, on);
         }
@@ -191,7 +225,7 @@ impl View {
         let r = if self.shadow { r.shrink(SHADOW_PAD) } else { r };
         let sh = if self.shadow { ((o - 0.3) / 0.3).clamp(0.0, 1.0) * (1.0 - ghost) } else { 0.0 };
         if sh > 0.0 {
-            let a = if pal.dark { 78.0 } else { 26.0 } * sh;
+            let a = if pal.dark { 56.0 } else { 22.0 } * sh;
             let shadow = egui::epaint::Shadow { offset: [0, 1], blur: 8, spread: 0, color: Color32::from_black_alpha(a as u8) };
             ui.painter().add(shadow.as_shape(r, 8));
         }
@@ -336,6 +370,9 @@ impl View {
             }
         };
 
+        // a countdown on screen while a bedtime is set: the night still gets a quiet line
+        let night = if progress.is_some() && self.sleep.enabled { Some(self.sleep_line()) } else { None };
+
         // ---- fit the number to the window, edge to edge
         ui.set_opacity(text_a);
         let p = ui.painter().clone();
@@ -347,7 +384,20 @@ impl View {
         let pad = (r.height() * 0.12).clamp(3.0, 10.0);
         let avail_h = (r.height() - gap - pad * 2.0).max(8.0);
         let big = theme::quant(((r.width() - 12.0) * 100.0 / w100).min(avail_h / 0.74).clamp(10.0, 220.0), ctx.pixels_per_point(), 2.0);
-        let block = big * 0.74 + gap;
+        let mut block = big * 0.74 + gap;
+        // third line only in room the digits leave unused (a window taller than the number
+        // needs) and only when it fits the width: it never shrinks the clock
+        let ppp = ctx.pixels_per_point();
+        let tiny = theme::quant(small * 0.84, ppp, 1.0).min(small - 1.0 / ppp).max(8.0);
+        let night = night.filter(|line| {
+            let spare = r.height() - pad * 2.0 - block;
+            let w = p.layout_no_wrap(line.clone(), theme::regular(tiny), Color32::WHITE).size().x;
+            two_lines && spare >= tiny * 1.7 && w <= r.width() - 16.0
+        });
+        if night.is_some() {
+            block += tiny * 1.45;
+            ctx.request_repaint_after(Duration::from_secs(30));
+        }
         let top = r.center().y - block * 0.5;
         let main_y = top + big * 0.37 - big * 0.06;
         // faint clock: a thin bevel on one side of the strokes, not a ring around them.
@@ -370,6 +420,10 @@ impl View {
                 p.text(at + dir * 0.6, Align2::CENTER_CENTER, &sub, theme::regular(small), edge.gamma_multiply((0.3 * halo / text_a).min(1.0)));
             }
             p.text(at, Align2::CENTER_CENTER, sub, theme::regular(small), sub_col);
+            if let Some(line) = night {
+                let at = at + Vec2::new(0.0, small * 0.6 + tiny * 0.95);
+                p.text(at, Align2::CENTER_CENTER, line, theme::regular(tiny), pal.text3.gamma_multiply(0.82));
+            }
         }
         if let Some((frac, resting)) = progress {
             let y = r.bottom() - 2.5;
@@ -400,13 +454,13 @@ impl View {
             let close = slot();
             let expand = slot();
             let pin = slot();
-            if cap_button(ui, &pal, close, Glyph::Close, false, hover) {
+            if cap_button(ui, &pal, close, Glyph::Close, false, hover, 1.0) {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
-            if cap_button(ui, &pal, expand, Glyph::Expand, false, hover) {
+            if cap_button(ui, &pal, expand, Glyph::Expand, false, hover, 1.0) {
                 self.toggle_mini(&ctx, true);
             }
-            if cap_button(ui, &pal, pin, Glyph::Pin, self.pinned, hover) {
+            if cap_button(ui, &pal, pin, Glyph::Pin, self.pinned, hover, 1.0) {
                 let on = !self.pinned;
                 self.set_pinned(&ctx, on);
             }

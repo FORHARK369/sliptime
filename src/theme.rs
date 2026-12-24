@@ -82,6 +82,45 @@ impl Pal {
     }
 }
 
+fn lin(c: u8) -> f32 {
+    let v = c as f32 / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn luma(c: Color32) -> f32 {
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// Contrast ratio of the mini clock's digits for palette `dark`, with its background at
+/// `opacity` over a backdrop of linear luminance `behind`.
+pub fn mini_contrast(dark: bool, glass: bool, opacity: f32, behind: f32) -> f32 {
+    let p = Pal::new(dark, glass, [0, 120, 212]);
+    // background coverage as the mini view paints it
+    let a = opacity.clamp(0.0, 1.0) * if glass { 0.77 } else { 0.96 };
+    let bg = a * luma(p.solid_bg) + (1.0 - a) * behind;
+    let fg = luma(p.text);
+    (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05)
+}
+
+/// Auto text tone for the mini clock: the system's choice while it reads well over what is
+/// behind the clock, otherwise the tone that reads better. `current` is the tone in use, so
+/// a backdrop near the threshold does not make it flicker.
+pub fn mini_auto_dark(system_dark: bool, current: bool, glass: bool, opacity: f32, behind: f32) -> bool {
+    let c = |d: bool| mini_contrast(d, glass, opacity, behind);
+    let back_to_system = if current == system_dark { 4.5 } else { 5.5 };
+    if c(system_dark) >= back_to_system {
+        system_dark
+    } else if c(!current) > c(current) * 1.2 {
+        !current
+    } else {
+        current
+    }
+}
+
 pub const LIGHT: &str = "light";
 pub const MEDIUM: &str = "medium";
 
@@ -117,4 +156,22 @@ pub fn fonts() -> FontDefinitions {
     f.families.insert(FontFamily::Name(LIGHT.into()), vec!["l".into(), "r".into()]);
     f.families.insert(FontFamily::Name(MEDIUM.into()), vec!["m".into(), "r".into()]);
     f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn faint_dark_clock_on_white_desktop_turns_dark_text() {
+        // system dark, clock at 30 % over a white page: light digits on light grey
+        assert!(!mini_auto_dark(true, true, false, 0.3, 0.9));
+        // opaque: the system tone is fine
+        assert!(mini_auto_dark(true, true, false, 1.0, 0.9));
+        // light system on a dark wallpaper at low opacity: light text
+        assert!(mini_auto_dark(false, false, true, 0.2, 0.02));
+        // no flicker just past the threshold
+        let d = mini_auto_dark(true, false, false, 0.6, 0.5);
+        assert_eq!(d, mini_auto_dark(true, d, false, 0.6, 0.5));
+    }
 }

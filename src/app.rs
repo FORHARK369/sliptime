@@ -78,6 +78,8 @@ struct Surface {
     /// last frame with input or a running animation
     active: Instant,
     idle_trimmed: bool,
+    /// font atlas side; nudging it by a texel makes egui start a fresh atlas
+    atlas_side: usize,
 }
 
 impl Surface {
@@ -103,6 +105,7 @@ impl Surface {
             min_frame: Duration::from_millis(16),
             active: now,
             idle_trimmed: true,
+            atlas_side: 2048,
         }
     }
 
@@ -132,6 +135,7 @@ impl Surface {
         self.next = None;
         egui_winit::update_viewport_info(&mut self.info, ctx, &self.window, false);
         let mut raw = self.state.take_egui_input(&self.window);
+        raw.max_texture_side = Some(self.atlas_side);
         let had_input = !raw.events.is_empty();
         raw.viewports = std::iter::once((ViewportId::ROOT, self.info.clone())).collect();
         let mut out = ctx.run_ui(raw, |ui| ui_fn(ui));
@@ -217,6 +221,9 @@ pub struct App {
     trimmed: bool,
     show_handle: isize,
     next_poll: Option<Instant>,
+    /// mini clock, auto text: luminance just outside it, and when to look again
+    behind: Option<f32>,
+    behind_next: Option<Instant>,
     tray: Option<tray_icon::TrayIcon>,
 }
 
@@ -230,6 +237,8 @@ pub fn run(show_handle: isize, start_hidden: bool) {
         s.interaction.selectable_labels = false;
         s.animation_time = 0.18;
     });
+    // the content zoom follows the window size only
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
     {
         let proxy = proxy.clone();
         ctx.set_request_repaint_callback(move |info| {
@@ -265,6 +274,7 @@ pub fn run(show_handle: isize, start_hidden: bool) {
 
     let full = saved.full.map(|(w, h)| egui::vec2(w, h)).unwrap_or(crate::chrome::FULL_SIZE);
     let view = View {
+        zoom: 1.0,
         h,
         tab: saved.tab.unwrap_or(0).min(1),
         cd: saved.cd.unwrap_or([0, 25, 0]),
@@ -324,6 +334,8 @@ pub fn run(show_handle: isize, start_hidden: bool) {
         trimmed: false,
         show_handle,
         next_poll: None,
+        behind: None,
+        behind_next: None,
         tray: None,
     };
     let _ = event_loop.run_app(&mut app);
@@ -453,7 +465,7 @@ impl App {
             self.next_poll = None;
             return;
         }
-        platform::strip_caption(m.hwnd);
+        platform::strip_caption(m.hwnd, self.view.compact);
         let mut moved_mode = false;
         // the mini view paints its own (adjustable) background and its own light shadow,
         // so the OS backdrop and system shadow step aside
@@ -599,8 +611,41 @@ impl App {
         match self.view.text_theme {
             1 => false,
             2 => true,
-            _ => self.ctx.theme() == egui::Theme::Dark,
+            _ => {
+                let system = self.ctx.theme() == egui::Theme::Dark;
+                // a translucent mini clock reads against what is behind it, not the system theme
+                match self.behind {
+                    Some(l) if self.view.compact => {
+                        let cur = self.dark_applied.map_or(system, |d| d.0);
+                        theme::mini_auto_dark(system, cur, self.view.style == 1, self.view.opacity, l)
+                    }
+                    _ => system,
+                }
+            }
         }
+    }
+
+    /// Auto text on the mini clock: look at the backdrop every couple of seconds (not while a
+    /// button is held, so a drag across a busy desktop does not flip it on the way).
+    fn sample_behind(&mut self, now: Instant) -> Option<Instant> {
+        let on = self.visible && self.view.compact && self.view.text_theme == 0;
+        if !on {
+            self.behind = None;
+            self.behind_next = None;
+            return None;
+        }
+        let Some(m) = &self.main else { return None };
+        if self.behind_next.is_none_or(|t| t <= now) {
+            self.behind_next = Some(now + Duration::from_secs(2));
+            if !platform::mouse_down() {
+                let before = self.want_dark();
+                self.behind = platform::backdrop_luma(m.hwnd);
+                if self.want_dark() != before {
+                    m.window.request_redraw();
+                }
+            }
+        }
+        self.behind_next
     }
 
     fn apply(&mut self, el: &ActiveEventLoop, m: Msg) {
@@ -752,7 +797,7 @@ impl App {
             });
         }
         let s = Surface::new(&ctx, window);
-        platform::strip_caption(s.hwnd);
+        platform::strip_caption(s.hwnd, false);
         platform::apply_backdrop(s.hwnd, self.view.pal.dark, 3);
         s.window.set_visible(true);
         s.window.focus_window();
@@ -771,6 +816,22 @@ impl App {
         let _ = (m, dark);
         self.apply_window_state();
         let Some(m) = self.main.as_mut() else { return };
+        // page zoom follows the window size in steps; while a resize drag grows the window it
+        // waits for the release, so a live drag never rasterises text at every step on the way
+        let logical = m.window.inner_size().to_logical::<f32>(m.window.scale_factor());
+        let want = crate::chrome::content_zoom(egui::vec2(logical.width, logical.height));
+        let z = self.view.zoom;
+        let mut held = false;
+        if want != z {
+            if want > z && platform::mouse_down() {
+                held = true;
+            } else {
+                self.view.zoom = want;
+                self.ctx.set_zoom_factor(want);
+                // text at the old zoom is never drawn again: drop its glyphs with the atlas
+                m.atlas_side = if m.atlas_side == 2048 { 2047 } else { 2048 };
+            }
+        }
         let view = &mut self.view;
         let mut title = String::new();
         let (cmds, delay) = m.frame(&self.ctx, |ui| title = view.draw(ui));
@@ -781,6 +842,9 @@ impl App {
         let focused = m.window.has_focus();
         if delay != Duration::MAX {
             m.schedule(delay, focused);
+        }
+        if held {
+            m.schedule(Duration::from_millis(120), focused);
         }
         if !self.view.compact {
             let s = m.window.inner_size().to_logical::<f32>(m.window.scale_factor());
@@ -1017,7 +1081,7 @@ impl ApplicationHandler<Wake> for App {
         {
             s.gl = gl;
         }
-        platform::strip_caption(s.hwnd);
+        platform::strip_caption(s.hwnd, false);
         {
             let tx = self.tx.clone();
             let ctx = self.ctx.clone();
@@ -1149,7 +1213,11 @@ impl ApplicationHandler<Wake> for App {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        let behind = self.sample_behind(now);
         let mut min = |t: Instant| wait = Some(wait.map_or(t, |w| w.min(t)));
+        if let Some(t) = behind {
+            min(t);
+        }
         if let Some(m) = &mut self.main {
             if let Some(t) = m.next {
                 if t <= now && self.visible {

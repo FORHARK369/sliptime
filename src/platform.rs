@@ -38,35 +38,6 @@ mod imp {
         }
     }
 
-    /// Without WS_SYSMENU, DWM stops drawing its own caption buttons under our client area.
-    /// `bare` (the mini clock) also drops WS_CAPTION and keeps non-client rendering off: a
-    /// captioned or sizable window otherwise gets the large system drop shadow, and Windows
-    /// turns it back on whenever the style is rewritten (winit does that on level changes).
-    /// WS_THICKFRAME stays: the system resize loop (SC_SIZE) refuses windows without it.
-    pub fn strip_caption(hwnd: isize, bare: bool) {
-        use windows_sys::Win32::UI::WindowsAndMessaging::*;
-        if hwnd == 0 {
-            return;
-        }
-        unsafe {
-            let h = hwnd as HWND;
-            let st = GetWindowLongPtrW(h, GWL_STYLE);
-            let mut want = st & !((WS_SYSMENU | WS_MAXIMIZEBOX) as isize);
-            if bare {
-                want &= !(WS_CAPTION as isize);
-            } else {
-                want |= WS_CAPTION as isize;
-            }
-            if want != st {
-                SetWindowLongPtrW(h, GWL_STYLE, want);
-                if bare {
-                    set_nc_rendering(h, false);
-                }
-                SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-            }
-        }
-    }
-
     /// Non-client rendering by DWM: frame, border, rounded corners and the drop shadow.
     /// Off, the window is exactly its own pixels.
     unsafe fn set_nc_rendering(h: HWND, on: bool) {
@@ -107,18 +78,33 @@ mod imp {
         }
     }
 
-    // ------------------------------------------------------------ resize hit test
+    // ------------------------------------------------------------ frame + hit test
     //
-    // One rule for every edge and corner of the main window, full or mini: the system asks
-    // WM_NCHITTEST before anything else sees the mouse, so a band along the border answers
+    // Every window of ours is subclassed here. The client area always covers the whole
+    // window (WM_NCCALCSIZE), so there is no non-client strip left for Windows to paint, and
+    // styles that would bring back a caption or caption buttons are masked out before they
+    // apply (WM_STYLECHANGING): winit rewrites the style on level/visibility changes, and a
+    // style that flips for even one frame shows a classic title bar.
+    //
+    // The main window also answers WM_NCHITTEST: a band along the border returns
     // HTLEFT/HTTOPRIGHT/... ahead of whatever widget is drawn underneath, and Windows runs
-    // its own resize loop. Right-click on the band opens the menu instead.
+    // its own resize loop. Right-click on the band opens the menu instead. The mini clock's
+    // shadow margin is not part of the window as far as the mouse goes.
 
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
     use std::sync::Mutex;
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-    static OLD_PROC: AtomicIsize = AtomicIsize::new(0);
+    #[derive(Clone, Copy)]
+    struct Sub {
+        hwnd: isize,
+        old: isize,
+        bare: bool,
+    }
+
+    static SUBS: Mutex<Vec<Sub>> = Mutex::new(Vec::new());
+    static MAIN: AtomicIsize = AtomicIsize::new(0);
+    static INSET: AtomicI32 = AtomicI32::new(0);
     static WIDE_BAND: AtomicBool = AtomicBool::new(false);
     #[allow(clippy::type_complexity)]
     static ON_MENU: Mutex<Option<Box<dyn Fn(i32, i32) + Send>>> = Mutex::new(None);
@@ -128,10 +114,21 @@ mod imp {
         WIDE_BAND.store(on, Ordering::Relaxed);
     }
 
+    /// Transparent margin (physical px) around the main window's body: the mini clock's shadow.
+    pub fn set_hit_inset(px: i32) {
+        INSET.store(px.max(0), Ordering::Relaxed);
+    }
+
     /// Hit-test code for a screen point: a resize code on the border band, HTCLIENT inside,
-    /// HTNOWHERE outside the window.
+    /// HTNOWHERE outside the window (or in the main window's shadow margin).
     pub fn edge_hit(hwnd: isize, x: i32, y: i32) -> u32 {
-        let (l, t, r, b) = window_rect(hwnd);
+        let (mut l, mut t, mut r, mut b) = window_rect(hwnd);
+        if hwnd == MAIN.load(Ordering::Relaxed) {
+            let i = INSET.load(Ordering::Relaxed);
+            if r - l > 4 * i && b - t > 4 * i {
+                (l, t, r, b) = (l + i, t + i, r - i, b - i);
+            }
+        }
         if x < l || x >= r || y < t || y >= b {
             return wm::HTNOWHERE;
         }
@@ -173,19 +170,50 @@ mod imp {
         ((lp & 0xFFFF) as u16 as i16 as i32, ((lp >> 16) & 0xFFFF) as u16 as i16 as i32)
     }
 
-    unsafe extern "system" fn hit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        let old: wm::WNDPROC = std::mem::transmute(OLD_PROC.load(Ordering::Relaxed));
+    /// The style a window of ours may have: never a system menu (it brings DWM caption
+    /// buttons), never a maximize box; a bare window also has no caption and no minimize box.
+    /// WS_THICKFRAME stays: the system resize loop (SC_SIZE) refuses windows without it.
+    fn masked(st: u32, bare: bool) -> u32 {
+        let mut st = st & !(wm::WS_SYSMENU | wm::WS_MAXIMIZEBOX);
+        if bare {
+            st &= !(wm::WS_CAPTION | wm::WS_MINIMIZEBOX);
+        }
+        st
+    }
+
+    fn sub_of(hwnd: HWND) -> Option<Sub> {
+        SUBS.lock().ok()?.iter().find(|s| s.hwnd == hwnd as isize).copied()
+    }
+
+    unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        let Some(sub) = sub_of(hwnd) else { return wm::DefWindowProcW(hwnd, msg, wp, lp) };
+        let old: wm::WNDPROC = std::mem::transmute(sub.old);
+        let main = hwnd as isize == MAIN.load(Ordering::Relaxed);
         match msg {
-            wm::WM_NCHITTEST => {
+            wm::WM_STYLECHANGING if wp as i32 == wm::GWL_STYLE => {
+                let ss = &mut *(lp as *mut wm::STYLESTRUCT);
+                ss.styleNew = masked(ss.styleNew, sub.bare);
+            }
+            // client = the whole window: nothing non-client is left to paint
+            wm::WM_NCCALCSIZE if wp != 0 => return 0,
+            // activation must not repaint a (classic) caption
+            wm::WM_NCACTIVATE => return wm::CallWindowProcW(old, hwnd, msg, wp, -1),
+            wm::WM_NCPAINT if sub.bare => return 0,
+            wm::WM_ERASEBKGND => return 1,
+            wm::WM_NCHITTEST if main => {
                 let (x, y) = lp_xy(lp);
                 let ht = edge_hit(hwnd as isize, x, y);
                 if is_border(ht) {
                     return ht as LRESULT;
                 }
+                if ht == wm::HTNOWHERE {
+                    // the shadow margin: let the mouse fall through
+                    return wm::HTTRANSPARENT as LRESULT;
+                }
             }
             // right button on the band: our menu, never the system's
-            wm::WM_NCRBUTTONDOWN | wm::WM_NCRBUTTONDBLCLK if is_border(wp as u32) => return 0,
-            wm::WM_NCRBUTTONUP if is_border(wp as u32) => {
+            wm::WM_NCRBUTTONDOWN | wm::WM_NCRBUTTONDBLCLK if main && is_border(wp as u32) => return 0,
+            wm::WM_NCRBUTTONUP if main && is_border(wp as u32) => {
                 let (x, y) = lp_xy(lp);
                 if let Some(f) = ON_MENU.lock().ok().as_ref().and_then(|g| g.as_ref()) {
                     f(x, y);
@@ -193,10 +221,58 @@ mod imp {
                 return 0;
             }
             // no maximize-to-full-height on a double-click of the band
-            wm::WM_NCLBUTTONDBLCLK if is_border(wp as u32) => return 0,
+            wm::WM_NCLBUTTONDBLCLK if main && is_border(wp as u32) => return 0,
+            wm::WM_NCDESTROY => {
+                if let Ok(mut v) = SUBS.lock() {
+                    v.retain(|s| s.hwnd != hwnd as isize);
+                }
+                wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, sub.old);
+            }
             _ => {}
         }
         wm::CallWindowProcW(old, hwnd, msg, wp, lp)
+    }
+
+    /// Take over a window's frame (see above). `bare` windows (the mini clock) also lose the
+    /// caption and DWM non-client rendering: no system frame, border or shadow.
+    pub fn install_frame(hwnd: isize, bare: bool) {
+        if hwnd == 0 || sub_of(hwnd as HWND).is_some() {
+            return;
+        }
+        unsafe {
+            let old = wm::GetWindowLongPtrW(hwnd as HWND, wm::GWLP_WNDPROC);
+            SUBS.lock().unwrap().push(Sub { hwnd, old, bare });
+            wm::SetWindowLongPtrW(hwnd as HWND, wm::GWLP_WNDPROC, frame_proc as *const () as usize as isize);
+        }
+        set_frame(hwnd, bare);
+    }
+
+    /// Switch a window between bare (mini clock) and framed (full window, keeps the caption
+    /// style that Mica/Acrylic and the system shadow rely on). Cheap when nothing changes.
+    pub fn set_frame(hwnd: isize, bare: bool) {
+        if hwnd == 0 {
+            return;
+        }
+        if let Ok(mut v) = SUBS.lock() {
+            if let Some(s) = v.iter_mut().find(|s| s.hwnd == hwnd) {
+                s.bare = bare;
+            }
+        }
+        unsafe {
+            let h = hwnd as HWND;
+            let st = wm::GetWindowLongPtrW(h, wm::GWL_STYLE) as u32;
+            let mut want = masked(st, bare);
+            if !bare {
+                want |= wm::WS_CAPTION;
+            }
+            if want != st {
+                wm::SetWindowLongPtrW(h, wm::GWL_STYLE, want as isize);
+                if bare {
+                    set_nc_rendering(h, false);
+                }
+                wm::SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE | wm::SWP_FRAMECHANGED);
+            }
+        }
     }
 
     /// The window is always-on-top right now.
@@ -239,17 +315,15 @@ mod imp {
         }
     }
 
-    /// Route the window's hit testing through `edge_hit`. `on_menu` gets the screen point of
-    /// a right-click on the band.
+    /// The main window: frame handling plus `edge_hit` resizing. `on_menu` gets the screen
+    /// point of a right-click on the band.
     pub fn install_hit_test(hwnd: isize, on_menu: impl Fn(i32, i32) + Send + 'static) {
-        if hwnd == 0 || OLD_PROC.load(Ordering::Relaxed) != 0 {
+        if hwnd == 0 {
             return;
         }
         *ON_MENU.lock().unwrap() = Some(Box::new(on_menu));
-        unsafe {
-            let old = wm::SetWindowLongPtrW(hwnd as HWND, wm::GWLP_WNDPROC, hit_proc as *const () as usize as isize);
-            OLD_PROC.store(old, Ordering::Relaxed);
-        }
+        MAIN.store(hwnd, Ordering::Relaxed);
+        install_frame(hwnd, false);
     }
 
     /// True when the user's UI language is Chinese.
@@ -540,7 +614,9 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     pub fn present(_h: isize, _w: usize, _hh: usize, _b: &[u32]) {}
-    pub fn strip_caption(_h: isize, _bare: bool) {}
+    pub fn install_frame(_h: isize, _bare: bool) {}
+    pub fn set_frame(_h: isize, _bare: bool) {}
+    pub fn set_hit_inset(_px: i32) {}
     pub fn set_layer(_h: isize, _on: bool, _a: u8) {}
     pub fn system_zh() -> bool {
         true

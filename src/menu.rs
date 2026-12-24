@@ -24,6 +24,8 @@ pub enum Msg {
     TextTheme(usize),
     Lang(usize),
     Shadow,
+    /// full window: how much backdrop colour shows through
+    Tint(f32),
     UnpassDone,
     StartCountdown,
     StartFocus,
@@ -47,6 +49,7 @@ pub struct Model {
     pub text_theme: usize,
     pub lang: usize,
     pub shadow: bool,
+    pub tint: f32,
     pub unpass_done: bool,
     /// countdown length the quick-start row would use (seconds), and focus minutes
     pub cd_secs: u64,
@@ -64,7 +67,7 @@ const SEP: f32 = 9.0;
 
 pub fn height(m: &Model) -> f32 {
     if m.page == 1 {
-        return PAD * 2.0 + ACT + 4.0 + 6.0 * ROW;
+        return PAD * 2.0 + ACT + 4.0 + 7.0 * ROW;
     }
     let quick = if m.compact { QUICK + 4.0 } else { 0.0 };
     PAD * 2.0 + quick + 3.0 * ROW + SEP + 4.0 * ACT
@@ -170,6 +173,10 @@ pub fn draw(ui: &mut Ui, pal: &Pal, m: &mut Model) -> (Vec<Msg>, bool) {
         m.autostart = toggle_row(ui, &mut y, t("开机启动", "Start with Windows"), m.autostart, Msg::Autostart, &mut out);
         m.shadow = toggle_row(ui, &mut y, t("迷你时钟阴影", "Mini clock shadow"), m.shadow, Msg::Shadow, &mut out);
         m.unpass_done = toggle_row(ui, &mut y, t("结束后临时取消穿透", "Pause click-through when done"), m.unpass_done, Msg::UnpassDone, &mut out);
+        if let Some(v) = slider_row(ui, pal, x0, x1, &mut y, t("背景透色", "Backdrop tint"), "tint-slider", 0.0, m.tint) {
+            m.tint = v;
+            out.push(Msg::Tint(v));
+        }
         let s = seg_row(ui, &mut y, t("外观", "Style"), "menu-style", &[t("标准", "Fluent"), t("玻璃", "Glass")], m.style);
         if s != m.style {
             m.style = s;
@@ -222,28 +229,10 @@ pub fn draw(ui: &mut Ui, pal: &Pal, m: &mut Model) -> (Vec<Msg>, bool) {
         y += QUICK + 4.0;
     }
 
-    // ---- opacity: continuous slider, wheel anywhere on the row; one value per window mode
+    // ---- opacity: one value per window mode
     {
         let (min, cur) = if m.compact { (crate::chrome::MINI_MIN_OPACITY, m.opacity) } else { (crate::chrome::BIG_MIN_OPACITY, m.big_opacity) };
-        let r = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + ROW));
-        label(&p, y, ROW, t("透明度", "Opacity"));
-        let lw = p.layout_no_wrap(t("透明度", "Opacity").to_string(), theme::regular(13.5), pal.text).size().x;
-        let track = Rect::from_min_max(Pos2::new(x0 + 12.0 + lw + 16.0, r.center().y - 2.0), Pos2::new(x1 - 52.0, r.center().y + 2.0));
-        let resp = ui.interact(Rect::from_min_max(Pos2::new(track.left() - 8.0, r.top()), Pos2::new(track.right() + 8.0, r.bottom())), Id::new("op-slider"), Sense::click_and_drag());
-        let span = 1.0 - min;
-        let mut v = cur;
-        if let Some(pos) = resp.interact_pointer_pos() {
-            if resp.dragged() || resp.clicked() || resp.is_pointer_button_down_on() {
-                v = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) * span + min;
-            }
-        }
-        if ui.rect_contains_pointer(r) {
-            let d = ui.input(|i| i.smooth_scroll_delta.y + i.smooth_scroll_delta.x);
-            if d != 0.0 {
-                v = (v + d / 500.0).clamp(min, 1.0);
-            }
-        }
-        if (v - cur).abs() > 1e-4 {
+        if let Some(v) = slider_row(ui, pal, x0, x1, &mut y, t("透明度", "Opacity"), "op-slider", min, cur) {
             if m.compact {
                 m.opacity = v;
                 out.push(Msg::Opacity(v));
@@ -252,23 +241,6 @@ pub fn draw(ui: &mut Ui, pal: &Pal, m: &mut Model) -> (Vec<Msg>, bool) {
                 out.push(Msg::BigOpacity(v));
             }
         }
-        let tt = (v - min) / span;
-        let xk = track.left() + track.width() * tt;
-        p.rect_filled(track, 2, pal.track);
-        p.rect_filled(Rect::from_min_max(track.min, Pos2::new(xk, track.max.y)), 2, pal.accent);
-        if pal.glass {
-            let tk = glass::touch(ui, resp.id, resp.hovered() || resp.dragged(), resp.is_pointer_button_down_on());
-            glass::orb_t(&p, Pos2::new(xk, track.center().y), 8.0 + 1.5 * tk.glow, pal.dark, None, &tk);
-        } else {
-            p.circle_filled(Pos2::new(xk, track.center().y), 7.0, if pal.dark { Color32::from_gray(235) } else { Color32::WHITE });
-            p.circle_stroke(Pos2::new(xk, track.center().y), 7.0, Stroke::new(1.0, pal.card_stroke));
-            p.circle_filled(Pos2::new(xk, track.center().y), 3.5, pal.accent);
-        }
-        p.text(Pos2::new(x1 - 12.0, r.center().y), Align2::RIGHT_CENTER, format!("{}%", (v * 100.0).round()), theme::regular(12.5), pal.text2);
-        if resp.hovered() || resp.dragged() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        y += ROW;
     }
 
     m.pinned = toggle_row(ui, &mut y, t("置顶", "Always on top"), m.pinned, Msg::Pin, &mut out);
@@ -317,4 +289,47 @@ pub fn draw(ui: &mut Ui, pal: &Pal, m: &mut Model) -> (Vec<Msg>, bool) {
         close = true;
     }
     (out, close)
+}
+
+/// Continuous slider row, min..1 shown as a percentage; the wheel works anywhere on the row.
+/// Returns the new value when it moved.
+#[allow(clippy::too_many_arguments)]
+fn slider_row(ui: &mut Ui, pal: &Pal, x0: f32, x1: f32, y: &mut f32, name: &str, id: &str, min: f32, cur: f32) -> Option<f32> {
+    let p = ui.painter().clone();
+    let r = Rect::from_min_max(Pos2::new(x0, *y), Pos2::new(x1, *y + ROW));
+    p.text(Pos2::new(x0 + 12.0, r.center().y), Align2::LEFT_CENTER, name, theme::regular(13.5), pal.text);
+    let lw = p.layout_no_wrap(name.to_string(), theme::regular(13.5), pal.text).size().x;
+    let track = Rect::from_min_max(Pos2::new(x0 + 12.0 + lw + 16.0, r.center().y - 2.0), Pos2::new(x1 - 52.0, r.center().y + 2.0));
+    let resp = ui.interact(Rect::from_min_max(Pos2::new(track.left() - 8.0, r.top()), Pos2::new(track.right() + 8.0, r.bottom())), Id::new(id), Sense::click_and_drag());
+    let span = 1.0 - min;
+    let mut v = cur;
+    if let Some(pos) = resp.interact_pointer_pos() {
+        if resp.dragged() || resp.clicked() || resp.is_pointer_button_down_on() {
+            v = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) * span + min;
+        }
+    }
+    if ui.rect_contains_pointer(r) {
+        let d = ui.input(|i| i.smooth_scroll_delta.y + i.smooth_scroll_delta.x);
+        if d != 0.0 {
+            v = (v + d / 500.0).clamp(min, 1.0);
+        }
+    }
+    let tt = (v - min) / span;
+    let xk = track.left() + track.width() * tt;
+    p.rect_filled(track, 2, pal.track);
+    p.rect_filled(Rect::from_min_max(track.min, Pos2::new(xk, track.max.y)), 2, pal.accent);
+    if pal.glass {
+        let tk = glass::touch(ui, resp.id, resp.hovered() || resp.dragged(), resp.is_pointer_button_down_on());
+        glass::orb_t(&p, Pos2::new(xk, track.center().y), 8.0 + 1.5 * tk.glow, pal.dark, None, &tk);
+    } else {
+        p.circle_filled(Pos2::new(xk, track.center().y), 7.0, if pal.dark { Color32::from_gray(235) } else { Color32::WHITE });
+        p.circle_stroke(Pos2::new(xk, track.center().y), 7.0, Stroke::new(1.0, pal.card_stroke));
+        p.circle_filled(Pos2::new(xk, track.center().y), 3.5, pal.accent);
+    }
+    p.text(Pos2::new(x1 - 12.0, r.center().y), Align2::RIGHT_CENTER, format!("{}%", (v * 100.0).round()), theme::regular(12.5), pal.text2);
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    *y += ROW;
+    ((v - cur).abs() > 1e-4).then_some(v)
 }

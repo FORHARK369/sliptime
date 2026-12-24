@@ -44,7 +44,11 @@ struct Saved {
     /// each mode's own last place and size (same units)
     big: Option<(i32, i32, f32, f32)>,
     mini: Option<(i32, i32, f32, f32)>,
+    /// shadow margin the mini rect was saved with (older files: 5)
+    mini_pad: Option<f32>,
     full: Option<(f32, f32)>,
+    /// full window: how much of the Mica colour shows through (0..1)
+    tint: Option<f32>,
 }
 
 fn state_path() -> Option<std::path::PathBuf> {
@@ -292,6 +296,7 @@ pub fn run(show_handle: isize, start_hidden: bool) {
         text_theme: saved.text_theme.unwrap_or(0).min(2),
         lang,
         shadow: saved.shadow.unwrap_or(true),
+        tint: saved.tint.unwrap_or(crate::chrome::DEFAULT_TINT).clamp(0.0, 1.0),
         unpass_done: saved.unpass_done.unwrap_or(true),
         pass_paused: false,
         switch_to: None,
@@ -308,7 +313,19 @@ pub fn run(show_handle: isize, start_hidden: bool) {
     // each mode's own rect; an older state file only has the one it was closed in
     let mini_win = saved.win.filter(|w| w.3 < 560.0 || w.2 < 330.0);
     let big_rect = saved.big.or(if mini_win.is_none() { saved.win } else { None });
-    let mini_rect = saved.mini.or(mini_win);
+    let mut mini_rect = saved.mini.or(mini_win);
+    // a rect saved around an older, narrower shadow margin: keep the clock's own size
+    if saved.shadow.unwrap_or(true) {
+        let d = crate::chrome::SHADOW_PAD - saved.mini_pad.unwrap_or(5.0);
+        if let Some((x, y, w, h)) = mini_rect.as_mut() {
+            if d != 0.0 {
+                *x -= d.round() as i32;
+                *y -= d.round() as i32;
+                *w += 2.0 * d;
+                *h += 2.0 * d;
+            }
+        }
+    }
     let mut app = App {
         ctx,
         view,
@@ -361,6 +378,8 @@ impl App {
         s.full = Some((v.full_size.x, v.full_size.y));
         s.big = self.big_rect;
         s.mini = self.mini_rect;
+        s.mini_pad = Some(crate::chrome::SHADOW_PAD);
+        s.tint = Some((v.tint * 100.0).round() / 100.0);
         if let Some(m) = &self.main {
             if let Ok(p) = m.window.outer_position() {
                 let sz = m.window.inner_size().to_logical::<f32>(m.window.scale_factor());
@@ -465,7 +484,9 @@ impl App {
             self.next_poll = None;
             return;
         }
-        platform::strip_caption(m.hwnd, self.view.compact);
+        platform::set_frame(m.hwnd, self.view.compact);
+        let inset = if self.view.compact && self.view.shadow { (crate::chrome::SHADOW_PAD as f64 * m.window.scale_factor()).round() as i32 } else { 0 };
+        platform::set_hit_inset(inset);
         let mut moved_mode = false;
         // the mini view paints its own (adjustable) background and its own light shadow,
         // so the OS backdrop and system shadow step aside
@@ -696,6 +717,12 @@ impl App {
                 self.view.lang = k;
                 crate::i18n::set_en(crate::i18n::resolve(k, self.system_zh));
             }
+            Msg::Tint(v) => {
+                self.view.tint = v.clamp(0.0, 1.0);
+                if let Some(m) = &mut self.main {
+                    m.window.request_redraw();
+                }
+            }
             Msg::UnpassDone => {
                 self.view.unpass_done = !self.view.unpass_done;
                 if !self.view.unpass_done {
@@ -704,6 +731,8 @@ impl App {
             }
             Msg::Shadow => {
                 self.view.shadow = !self.view.shadow;
+                let d = if self.view.shadow { crate::chrome::SHADOW_PAD } else { -crate::chrome::SHADOW_PAD };
+                self.grow_mini(d);
                 self.compact_applied = None;
             }
             Msg::StartCountdown => {
@@ -754,6 +783,7 @@ impl App {
             text_theme: self.view.text_theme,
             lang: self.view.lang,
             shadow: self.view.shadow,
+            tint: self.view.tint,
             unpass_done: self.view.unpass_done,
             cd_secs: { let t = self.view.cd_total().as_secs(); if t == 0 { 25 * 60 } else { t } },
             focus_min: self.view.cycle_cfg.focus,
@@ -797,7 +827,7 @@ impl App {
             });
         }
         let s = Surface::new(&ctx, window);
-        platform::strip_caption(s.hwnd, false);
+        platform::install_frame(s.hwnd, false);
         platform::apply_backdrop(s.hwnd, self.view.pal.dark, 3);
         s.window.set_visible(true);
         s.window.focus_window();
@@ -935,6 +965,24 @@ impl App {
         let p = m.window.outer_position().ok()?;
         let sz = m.window.inner_size().to_logical::<f32>(m.window.scale_factor());
         (sz.width > 0.0 && sz.height > 0.0).then_some((p.x, p.y, sz.width, sz.height))
+    }
+
+    /// The shadow margin came or went: grow or shrink the mini clock's window by `d` logical
+    /// px on every side, so the clock itself stays where it is and keeps its size.
+    fn grow_mini(&mut self, d: f32) {
+        let sf = self.main.as_ref().map_or(1.0, |m| m.window.scale_factor());
+        let dp = (d as f64 * sf).round() as i32;
+        if self.visible && self.view.compact {
+            if let Some((x, y, w, h)) = self.current_rect() {
+                let Some(m) = &self.main else { return };
+                let _ = m.window.request_inner_size(LogicalSize::new(w + 2.0 * d, h + 2.0 * d));
+                m.window.set_outer_position(PhysicalPosition::new(x - dp, y - dp));
+                self.mini_rect = Some((x - dp, y - dp, w + 2.0 * d, h + 2.0 * d));
+                self.transition = true;
+            }
+        } else if let Some((x, y, w, h)) = self.mini_rect {
+            self.mini_rect = Some((x - dp, y - dp, w + 2.0 * d, h + 2.0 * d));
+        }
     }
 
     /// Moved or resized: remember it for the mode it belongs to (only that one).
@@ -1081,7 +1129,6 @@ impl ApplicationHandler<Wake> for App {
         {
             s.gl = gl;
         }
-        platform::strip_caption(s.hwnd, false);
         {
             let tx = self.tx.clone();
             let ctx = self.ctx.clone();

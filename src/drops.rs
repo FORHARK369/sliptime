@@ -431,6 +431,11 @@ mod host {
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+            // no frame, no erase: the window is exactly its layered pixels
+            WM_NCCALCSIZE if wp != 0 => return 0,
+            WM_NCPAINT => return 0,
+            WM_NCACTIVATE => return DefWindowProcW(hwnd, msg, wp, -1),
+            WM_ERASEBKGND => return 1,
             WM_MOUSEMOVE => {
                 let tracking = INBOX.with(|b| std::mem::replace(&mut b.borrow_mut().3, true));
                 if !tracking {

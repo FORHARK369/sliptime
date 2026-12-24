@@ -28,15 +28,19 @@ pub fn content_zoom(logical: Vec2) -> f32 {
     let fit = (logical.x / CONTENT_SIZE.x).min((logical.y - TITLE_H) / CONTENT_SIZE.y);
     ((fit / ZOOM_STEP + 1e-3).floor() * ZOOM_STEP).clamp(1.0, MAX_ZOOM)
 }
-pub const MINI_SIZE: Vec2 = Vec2::new(176.0, 78.0);
-/// room around the mini clock for its own soft shadow (logical px)
-pub const SHADOW_PAD: f32 = 5.0;
+/// mini clock window, shadow margin included (the body is 166 × 68)
+pub const MINI_SIZE: Vec2 = Vec2::new(166.0 + 2.0 * SHADOW_PAD, 68.0 + 2.0 * SHADOW_PAD);
+/// transparent margin around the mini clock for its own soft shadow (logical px)
+pub const SHADOW_PAD: f32 = 14.0;
 /// resize band along the window edge (logical px); wider in click-through mode, where it is
 /// the only part of the window that still catches the mouse
 pub const BAND: f32 = 9.0;
 pub const EDGE: f32 = 6.0;
 /// corners are grabbed from further along each side
 pub const CORNER: f32 = 14.0;
+/// full window, standard style: share of the Mica colour that shows through; the rest is
+/// covered with the neutral window tone
+pub const DEFAULT_TINT: f32 = 0.6;
 pub const MINI_MIN_OPACITY: f32 = 0.05;
 pub const BIG_MIN_OPACITY: f32 = 0.4;
 
@@ -220,14 +224,12 @@ impl View {
         let halo = ((0.15 - o) / 0.08).clamp(0.0, 1.0) * (1.0 - ghost);
         let text_a = (0.45 + 0.55 * o).max(0.5 + 0.3 * halo) * (1.0 - 0.78 * ghost);
 
-        // our own soft shadow in a thin transparent margin: much lighter than the system one,
-        // and gone entirely when switched off (the window then is just the clock)
+        // our own soft shadow, all the way round and a little deeper below, in a transparent
+        // margin; gone entirely when switched off (the window then is just the clock)
         let r = if self.shadow { r.shrink(SHADOW_PAD) } else { r };
         let sh = if self.shadow { ((o - 0.3) / 0.3).clamp(0.0, 1.0) * (1.0 - ghost) } else { 0.0 };
         if sh > 0.0 {
-            let a = if pal.dark { 56.0 } else { 22.0 } * sh;
-            let shadow = egui::epaint::Shadow { offset: [0, 1], blur: 8, spread: 0, color: Color32::from_black_alpha(a as u8) };
-            ui.painter().add(shadow.as_shape(r, 8));
+            mini_shadow(ui.painter(), r, pal.dark, sh);
         }
         let bg = ui.interact(r, Id::new("compact-bg"), Sense::click_and_drag());
         // the clock is glass too: light follows the pointer, a press gives a little
@@ -464,9 +466,17 @@ impl View {
                 let on = !self.pinned;
                 self.set_pinned(&ctx, on);
             }
-        } else if self.pinned {
-            p.circle_filled(Pos2::new(r.right() - 6.0, r.top() + 6.0), 1.6, pal.accent.gamma_multiply(0.8 * text_a));
         }
+    }
+}
+
+/// Soft wrap-around shadow for the mini clock body `r`: a wide faint layer plus a tighter
+/// contact layer, both nudged down a little. Fits inside SHADOW_PAD.
+pub fn mini_shadow(p: &egui::Painter, r: Rect, dark: bool, k: f32) {
+    let (wide, near) = if dark { (90.0, 46.0) } else { (40.0, 20.0) };
+    for (blur, dy, a) in [(12u8, 2i8, wide), (4, 1, near)] {
+        let shadow = egui::epaint::Shadow { offset: [0, dy], blur, spread: 0, color: Color32::from_black_alpha((a * k) as u8) };
+        p.add(shadow.as_shape(r, 8));
     }
 }
 

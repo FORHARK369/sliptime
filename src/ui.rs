@@ -55,6 +55,8 @@ pub struct View {
     pub lang: usize,
     /// system shadow under the mini clock
     pub shadow: bool,
+    /// full window, standard style: how much backdrop colour shows through (0..1)
+    pub tint: f32,
     /// when a countdown/phase ends, let clicks land on the window for a while even in click-through
     pub unpass_done: bool,
     /// click-through is suspended until this moment (set by the shell)
@@ -137,6 +139,10 @@ impl View {
         }
         if !self.translucent && !compact {
             ui.painter().rect_filled(full, 0.0, pal.solid_bg);
+        } else if !compact && !pal.glass && self.tint < 1.0 {
+            // Mica carries a lot of the wallpaper's colour; a neutral cover calms it
+            let c = pal.solid_bg;
+            ui.painter().rect_filled(full, 0.0, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), ((1.0 - self.tint) * 255.0).round() as u8));
         }
         if pal.glass && !compact {
             // a whisper of depth over the blurred desktop: light from above, dusk below

@@ -80,11 +80,14 @@ pub struct CycleCfg {
     pub focus: u32,
     pub rest: u32,
     pub rounds: u32,
+    /// the rounds were picked by hand: rhythm presets then leave them alone
+    #[serde(default)]
+    pub rounds_set: bool,
 }
 
 impl Default for CycleCfg {
     fn default() -> Self {
-        Self { focus: 45, rest: 10, rounds: 4 }
+        Self { focus: 45, rest: 10, rounds: 4, rounds_set: false }
     }
 }
 

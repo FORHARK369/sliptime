@@ -17,9 +17,9 @@ Two builds: **SlipTime.exe** (CPU-drawn, smallest memory) and **SlipTime-GPU.exe
 ## What it does
 
 - **Countdown**: wheel picker or just type; presets 1 / 25 / 45 min and 2 h; ends with three soft chimes and a small toast that never steals focus
-- **Focus cycles**: focus N min → break M min → repeat, any number of rounds (or endless), switching on its own
+- **Focus cycles**: focus N min → break M min → repeat, any number of rounds (or endless), switching on its own; click the focus bar to start, the gear beside it to set focus / break / rounds; picking a rhythm (25+5 …) runs endless rounds unless you have set the rounds yourself
 - **Sleep reminder**: set bedtime (or wake-up time) and how long to sleep; see how long until bed, or how much sleep is still possible once it's late; remind on time or 10 / 30 min early
-- **Mini clock**: always on top, opacity down to 5% (the digits get a faint embossed edge so they stay legible); a very light shadow of its own, which can be switched off in Settings, click-through; when a countdown ends, two little glass droplets (again / focus) bud off the clock's edge (flipping sides near the screen edge) and shrink back after 10 s; with no window shown they appear by the bottom-right corner
+- **Mini clock**: always on top, opacity down to 5% (the digits get a faint embossed edge so they stay legible), click-through; a very light shadow of its own, which can be switched off in Settings; when a countdown ends, two little glass droplets (again / focus) bud off the clock's edge (flipping sides near the screen edge) and shrink back after 10 s; with no window shown they appear by the bottom-right corner
 - **Looks**: Fluent (Mica, default) or Glass (liquid glass with no painted-on highlights: the only light follows the pointer, controls give and spring back when pressed); dark text, light text or follow the system, for use over any background; the full window has its own opacity
 - **Light**: CPU-drawn UI with GDI output that redraws only what changed and sits at zero CPU when idle; no audio library; gives memory back when hidden in the tray
 

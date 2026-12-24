@@ -288,7 +288,8 @@ mod host {
         }
 
         /// Follow the anchor when the mini clock is dragged.
-        pub fn moved(&mut self, anchor: (i32, i32, i32, i32), prefer_above: bool) {
+        pub fn moved(&mut self, anchor: (i32, i32, i32, i32), prefer_above: bool, scale: f32) {
+            self.scale = scale;
             let work = crate::platform::work_area_at((anchor.0 + anchor.2) / 2, (anchor.1 + anchor.3) / 2);
             let (side, x, y, w, h) = place(anchor, work, self.scale, prefer_above);
             self.model.side = side;

@@ -180,6 +180,33 @@ mod imp {
         wm::CallWindowProcW(old, hwnd, msg, wp, lp)
     }
 
+    /// The window is always-on-top right now.
+    pub fn is_topmost(hwnd: isize) -> bool {
+        unsafe { wm::GetWindowLongPtrW(hwnd as HWND, wm::GWL_EXSTYLE) & wm::WS_EX_TOPMOST as isize != 0 }
+    }
+
+    /// Pull a window back onto a screen when (almost) none of it is on one: a monitor was
+    /// unplugged, the layout changed during sleep, or a saved rect is stale.
+    pub fn ensure_onscreen(hwnd: isize) {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        let (l, t, r, b) = window_rect(hwnd);
+        if r <= l || b <= t {
+            return;
+        }
+        let (wl, wt, wr, wb) = work_area_at((l + r) / 2, (t + b) / 2);
+        let vis_w = r.min(wr) - l.max(wl);
+        let vis_h = b.min(wb) - t.max(wt);
+        let on = unsafe { !MonitorFromWindow(hwnd as HWND, MONITOR_DEFAULTTONULL).is_null() };
+        if on && vis_w >= 40.min(r - l) && vis_h >= 24.min(b - t) {
+            return;
+        }
+        let x = l.min(wr - (r - l)).max(wl);
+        let y = t.min(wb - (b - t)).max(wt);
+        unsafe {
+            wm::SetWindowPos(hwnd as HWND, std::ptr::null_mut(), x, y, 0, 0, wm::SWP_NOSIZE | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+        }
+    }
+
     /// Any mouse button held right now.
     pub fn mouse_down() -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -443,6 +470,10 @@ mod imp {
         super::HT_CLIENT
     }
     pub fn force_foreground(_h: isize) {}
+    pub fn is_topmost(_h: isize) -> bool {
+        false
+    }
+    pub fn ensure_onscreen(_h: isize) {}
     pub fn mouse_down() -> bool {
         false
     }

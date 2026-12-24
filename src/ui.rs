@@ -422,22 +422,16 @@ impl View {
             format!("专注 {} · 休息 {} · {} 轮", c.focus, c.rest, rounds)
         };
         p.text(Pos2::new(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, text, theme::regular(12.5), widgets::lerp_color(pal.text2, pal.text, h));
-        // chevron
-        let cx = r.right() - 46.0;
-        let s = egui::Stroke::new(1.3, pal.text3);
-        p.line_segment([Pos2::new(cx - 2.0, r.center().y - 4.0), Pos2::new(cx + 2.0, r.center().y)], s);
-        p.line_segment([Pos2::new(cx + 2.0, r.center().y), Pos2::new(cx - 2.0, r.center().y + 4.0)], s);
-        if resp.clicked() {
-            self.focus_open = true;
-        }
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        // quick start
+        // the pill starts the cycle; the gear opens its own settings sheet
         let pr = Rect::from_center_size(Pos2::new(r.right() - 19.0, r.center().y), Vec2::splat(28.0));
-        let go = at(ui, pr, |ui| widgets::round_button(ui, &pal, "focus-go", Icon::Play, 28.0, true, true));
-        if go.clicked() {
+        let gear = at(ui, pr, |ui| widgets::round_button(ui, &pal, "focus-cfg", Icon::Gear, 28.0, false, true));
+        if gear.clicked() {
+            self.focus_open = true;
+        } else if resp.clicked() && !ui.rect_contains_pointer(pr) {
             self.start_cycle();
+        }
+        if resp.hovered() && !ui.rect_contains_pointer(pr) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
     }
 
@@ -488,7 +482,10 @@ impl View {
         });
         c.focus = 5 + f as u32 * 5;
         c.rest = 1 + rs as u32;
-        c.rounds = rd as u32;
+        if rd as u32 != c.rounds {
+            c.rounds = rd as u32;
+            c.rounds_set = true;
+        }
         let p = ui.painter();
         for (i, l) in [t("专注 分", "focus min"), t("休息 分", "break min"), t("轮", "rounds")].iter().enumerate() {
             p.text(Pos2::new(col(i).center().x, wy + 58.0), Align2::CENTER_CENTER, *l, theme::regular(11.5), pal.text3);
@@ -505,6 +502,10 @@ impl View {
                 if widgets::chip(ui, &pal, label, cfg.focus == fo && cfg.rest == re).clicked() {
                     self.cycle_cfg.focus = fo;
                     self.cycle_cfg.rest = re;
+                    // a rhythm alone runs until stopped, unless rounds were chosen by hand
+                    if !self.cycle_cfg.rounds_set {
+                        self.cycle_cfg.rounds = 0;
+                    }
                 }
             }
         });

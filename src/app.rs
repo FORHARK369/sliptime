@@ -206,6 +206,8 @@ pub struct App {
     mini_rect: Option<(i32, i32, f32, f32)>,
     /// a mode switch is in flight (target: true = mini) until a frame shows that mode
     switching: Option<bool>,
+    /// a transition happened: the next apply_window_state also re-anchors and re-checks placement
+    transition: bool,
     system_zh: bool,
     /// last seen timer::Shared::ends, and until when click-through is suspended
     ends_seen: u64,
@@ -313,6 +315,7 @@ pub fn run(show_handle: isize, start_hidden: bool) {
         big_rect,
         mini_rect,
         switching: None,
+        transition: true,
         system_zh,
         ends_seen: 0,
         pass_until: None,
@@ -380,6 +383,7 @@ impl App {
 
     fn show(&mut self) {
         self.visible = true;
+        self.transition = true;
         self.trimmed = false;
         if let Some(m) = &mut self.main {
             m.invalidate();
@@ -393,6 +397,9 @@ impl App {
 
     fn hide(&mut self) {
         self.visible = false;
+        self.transition = true;
+        // droplets that were budding off the clock move to the toast corner
+        self.drops_anchor_moved();
         if let Some(m) = &mut self.main {
             m.window.set_visible(false);
             m.raster.release();
@@ -403,23 +410,85 @@ impl App {
 
     fn set_passthrough(&mut self, on: bool) {
         self.view.passthrough = on;
-        platform::set_wide_band(on);
+        self.transition = true;
         self.view.edge_hot = false;
         self.view.ghost = false;
-        self.apply_layer();
+        self.apply_window_state();
         if let Some(m) = &self.main {
             m.window.request_redraw();
         }
         self.next_poll = if on { Some(Instant::now()) } else { None };
     }
 
-    /// Click-through (minus the edge band under the cursor) and the full window's opacity.
-    fn apply_layer(&mut self) {
-        let Some(m) = &self.main else { return };
+    /// Bring the OS window in line with the view, in one place. Runs every frame, on every
+    /// click-through poll and right after every transition (show, mode switch, click-through,
+    /// pin, style/theme/shadow/opacity change). Every step is idempotent: the cheap ones
+    /// are re-checked each time (other code, winit included, may rewrite window styles),
+    /// the costly ones (backdrop, frame) only run when their inputs change.
+    fn apply_window_state(&mut self) {
+        let transition = std::mem::take(&mut self.transition);
+        let dark = self.want_dark();
+        if self.dark_applied != Some((dark, self.view.style)) {
+            let v = &mut self.view;
+            v.accent = platform::accent().unwrap_or(v.accent);
+            v.pal = Pal::new(dark, v.style == 1, v.accent);
+            self.dark_applied = Some((dark, v.style));
+            self.compact_applied = None;
+        }
+        // menu open across a change: it shows the current state
+        if let Some(p) = &mut self.popup {
+            let v = &self.view;
+            p.model.compact = v.compact;
+            p.model.visible = self.visible;
+            p.model.pinned = v.pinned;
+            p.model.passthrough = v.passthrough;
+            p.model.shadow = v.shadow;
+            p.model.style = v.style;
+            p.model.text_theme = v.text_theme;
+            p.model.lang = v.lang;
+        }
+        platform::set_wide_band(self.view.passthrough);
+        let Some(m) = self.main.as_mut() else { return };
+        if !self.visible {
+            self.next_poll = None;
+            return;
+        }
+        platform::strip_caption(m.hwnd);
+        let mut moved_mode = false;
+        // the mini view paints its own (adjustable) background and its own light shadow,
+        // so the OS backdrop and system shadow step aside
+        if self.compact_applied != Some((self.view.compact, self.view.shadow)) {
+            let v = &mut self.view;
+            let kind = if v.compact { 1 } else if v.style == 1 { 3 } else { 2 };
+            v.translucent = platform::apply_backdrop(m.hwnd, dark, kind);
+            self.compact_applied = Some((v.compact, v.shadow));
+            m.invalidate();
+            m.window.request_redraw();
+            moved_mode = true;
+        }
+        // the mini clock animates at a lower rate than the full window
+        m.min_frame = Duration::from_millis(if self.view.compact { 25 } else { 16 });
+        if platform::is_topmost(m.hwnd) != self.view.pinned {
+            m.window.set_window_level(if self.view.pinned { winit::window::WindowLevel::AlwaysOnTop } else { winit::window::WindowLevel::Normal });
+        }
+        // click-through: the edge band is polled in both modes, and only while it is on
+        if self.view.passthrough {
+            if self.next_poll.is_none() {
+                self.next_poll = Some(Instant::now());
+            }
+        } else {
+            self.next_poll = None;
+            self.view.edge_hot = false;
+            self.view.ghost = false;
+        }
         let v = &self.view;
         let through = v.passthrough && !v.edge_hot && self.pass_until.is_none();
         let alpha = if v.compact { 255 } else { (v.big_opacity.clamp(crate::chrome::BIG_MIN_OPACITY, 1.0) * 255.0).round() as u8 };
         platform::set_layer(m.hwnd, through, alpha);
+        if transition || moved_mode {
+            platform::ensure_onscreen(m.hwnd);
+            self.drops_anchor_moved();
+        }
     }
 
     /// A countdown or phase just ended: in click-through mode, let clicks land on the window
@@ -435,7 +504,7 @@ impl App {
             self.pass_until = Some(Instant::now() + Duration::from_secs(10));
             self.view.pass_paused = true;
             self.view.ghost = false;
-            self.apply_layer();
+            self.apply_window_state();
             if let Some(m) = &self.main {
                 m.window.request_redraw();
             }
@@ -453,25 +522,33 @@ impl App {
             return;
         }
         let scale = m.window.scale_factor() as f32;
-        let (anchor, above) = if self.visible {
-            (self.mini_body(), false)
-        } else {
-            let (_, _, wr, wb) = platform::work_area_at(0, 0);
-            let s = |v: f32| (v * scale) as i32;
-            ((wr - s(316.0) - s(14.0), wb - s(68.0) - s(14.0), wr - s(14.0), wb - s(14.0)), true)
-        };
+        let (anchor, above) = self.drops_anchor();
         let proxy = self.proxy.clone();
         self.drops = crate::drops::Host::open(anchor, scale, above, self.view.opacity, move |d| {
             let _ = proxy.lock().unwrap().send_event(Wake::Drops(d));
         });
     }
 
+    /// Where the droplets bud from: the mini clock while it is shown, otherwise the corner
+    /// where the toast appears.
+    fn drops_anchor(&self) -> ((i32, i32, i32, i32), bool) {
+        if self.visible && self.view.compact {
+            return (self.mini_body(), false);
+        }
+        let scale = self.main.as_ref().map_or(1.0, |m| m.window.scale_factor() as f32);
+        let (_, _, wr, wb) = platform::work_area_at(0, 0);
+        let s = |v: f32| (v * scale) as i32;
+        ((wr - s(316.0) - s(14.0), wb - s(68.0) - s(14.0), wr - s(14.0), wb - s(14.0)), true)
+    }
+
     fn drops_anchor_moved(&mut self) {
-        let body = self.mini_body();
+        if self.drops.is_none() {
+            return;
+        }
+        let (anchor, above) = self.drops_anchor();
+        let scale = self.main.as_ref().map_or(1.0, |m| m.window.scale_factor() as f32);
         if let Some(d) = &mut self.drops {
-            if self.visible && self.view.compact {
-                d.moved(body, false);
-            }
+            d.moved(anchor, above, scale);
         }
     }
 
@@ -510,7 +587,7 @@ impl App {
     fn resume_passthrough(&mut self) {
         if self.pass_until.take().is_some() {
             self.view.pass_paused = false;
-            self.apply_layer();
+            self.apply_window_state();
             if let Some(m) = &self.main {
                 m.window.request_redraw();
             }
@@ -563,7 +640,7 @@ impl App {
             }
             Msg::BigOpacity(v) => {
                 self.view.big_opacity = v.clamp(crate::chrome::BIG_MIN_OPACITY, 1.0);
-                self.apply_layer();
+                self.apply_window_state();
             }
             Msg::TextTheme(k) => {
                 self.view.text_theme = k;
@@ -608,6 +685,10 @@ impl App {
                 }
             }
         }
+        // every menu/tray action is a transition: re-apply the whole window state now
+        // (also when hidden, where nothing will paint)
+        self.transition = true;
+        self.apply_window_state();
         if let Some(m) = &self.main {
             m.window.request_redraw();
         }
@@ -687,14 +768,9 @@ impl App {
         if !self.visible {
             return;
         }
-        if self.dark_applied != Some((dark, self.view.style)) {
-            let v = &mut self.view;
-            v.accent = platform::accent().unwrap_or(v.accent);
-            v.pal = Pal::new(dark, v.style == 1, v.accent);
-            self.dark_applied = Some((dark, v.style));
-            self.compact_applied = None;
-        }
-        platform::strip_caption(m.hwnd);
+        let _ = (m, dark);
+        self.apply_window_state();
+        let Some(m) = self.main.as_mut() else { return };
         let view = &mut self.view;
         let mut title = String::new();
         let (cmds, delay) = m.frame(&self.ctx, |ui| title = view.draw(ui));
@@ -706,18 +782,6 @@ impl App {
         if delay != Duration::MAX {
             m.schedule(delay, focused);
         }
-        // the mini view paints its own (adjustable) background and its own light shadow,
-        // so the OS backdrop and system shadow step aside
-        if self.compact_applied != Some((self.view.compact, self.view.shadow)) {
-            let v = &mut self.view;
-            let kind = if v.compact { 1 } else if v.style == 1 { 3 } else { 2 };
-            v.translucent = platform::apply_backdrop(m.hwnd, dark, kind);
-            self.compact_applied = Some((v.compact, v.shadow));
-            m.invalidate();
-            m.window.request_redraw();
-        }
-        // the mini clock animates at a lower rate than the full window
-        m.min_frame = Duration::from_millis(if self.view.compact { 25 } else { 16 });
         if !self.view.compact {
             let s = m.window.inner_size().to_logical::<f32>(m.window.scale_factor());
             if s.width >= 330.0 && s.height >= 560.0 {
@@ -750,7 +814,7 @@ impl App {
         if let Some(to_mini) = self.view.switch_to.take() {
             self.switch_mode(to_mini);
         }
-        self.apply_layer();
+        self.apply_window_state();
         if std::mem::take(&mut self.view.context_menu) {
             let (x, y) = platform::cursor_pos();
             let _ = self.tx.send(Msg::Menu(x, y));
@@ -855,10 +919,8 @@ impl App {
         m.window.set_outer_position(PhysicalPosition::new(x, y));
         // the new mode re-applies its backdrop, click-through flags and edge band
         self.compact_applied = None;
-        platform::set_wide_band(self.view.passthrough);
-        if self.view.passthrough {
-            self.next_poll = Some(Instant::now());
-        }
+        self.transition = true;
+        self.next_poll = None;
         self.view.edge_hot = false;
         self.view.ghost = false;
         if let Some(m) = &mut self.main {
@@ -891,7 +953,7 @@ impl App {
             m.window.request_redraw();
         }
         // re-check the style every tick: a mode switch or winit may have rewritten it
-        self.apply_layer();
+        self.apply_window_state();
     }
 }
 
@@ -1020,6 +1082,10 @@ impl ApplicationHandler<Wake> for App {
                 }
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(false) => {
                     m.invalidate();
+                    if !matches!(event, WindowEvent::Resized(_)) {
+                        // new monitor / DPI or back from being covered: re-check everything
+                        self.transition = true;
+                    }
                     let resized = matches!(event, WindowEvent::Resized(_));
                     m.window.request_redraw();
                     self.save_at.get_or_insert(Instant::now() + Duration::from_secs(2));

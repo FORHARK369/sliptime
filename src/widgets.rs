@@ -535,6 +535,8 @@ pub enum Icon {
     Focus,
     /// countdown: an hourglass
     Hourglass,
+    /// settings
+    Gear,
 }
 
 fn arc(c: Pos2, r: f32, a0: f32, a1: f32) -> Vec<Pos2> {
@@ -583,6 +585,16 @@ pub fn draw_icon(p: &egui::Painter, c: Pos2, s: f32, icon: Icon, fg: Color32) {
         Icon::Focus => {
             p.circle_stroke(c, s * 1.08, Stroke::new(w, fg));
             p.circle_filled(c, s * 0.42, fg);
+        }
+        Icon::Gear => {
+            // a cog: solid ring with eight square teeth and a hole
+            let (ro, rb) = (s * 1.5, s * 1.05);
+            for k in 0..8 {
+                let a = k as f32 * TAU / 8.0 + TAU / 16.0;
+                let d = Vec2::new(a.cos(), a.sin());
+                p.line_segment([c + d * (rb - 0.5), c + d * ro], Stroke::new(s * 0.62, fg));
+            }
+            p.circle_stroke(c, rb * 0.78, Stroke::new(rb * 0.5, fg));
         }
         Icon::Hourglass => {
             let (hw, hh) = (s * 0.8, s * 1.1);

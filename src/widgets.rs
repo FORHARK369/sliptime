@@ -251,7 +251,7 @@ impl Wheel {
             let s = a.cos();
             let y = c.y + radius * a.sin();
             let near = (1.0 - d.abs()).clamp(0.0, 1.0);
-            let size = self.font * (0.62 + 0.38 * s.powf(1.5));
+            let size = theme::quant(self.font * (0.62 + 0.38 * s.powf(1.5)), ui.ctx().pixels_per_point(), 1.0);
             let col = lerp_color(pal.text3, pal.text, near * near);
             // fade out well before the cylinder edge so rows never crowd the rim
             let edge = ((s - 0.42) / 0.38).clamp(0.0, 1.0);
@@ -413,7 +413,7 @@ pub fn segmented(ui: &mut Ui, pal: &Pal, id: &str, opts: &[&str], sel: &mut usiz
         let pts = glass::rrect_points(rect, height * 0.5);
         let (t, b) = if pal.dark { (Color32::from_black_alpha(46), Color32::from_white_alpha(6)) } else { (Color32::from_black_alpha(16), Color32::from_white_alpha(60)) };
         glass::fill_vgrad(p, &pts, t, b);
-        let (hi, lo) = if pal.dark { (Color32::from_white_alpha(10), Color32::from_white_alpha(50)) } else { (Color32::from_black_alpha(10), Color32::from_white_alpha(200)) };
+        let (hi, lo) = if pal.dark { (Color32::from_white_alpha(18), Color32::from_white_alpha(18)) } else { (Color32::from_black_alpha(14), Color32::from_black_alpha(14)) };
         glass::rim(p, &pts, rect.center(), 1.0, hi, lo);
         glass::drop_t(p, knob, pal.dark, st.press, &touch);
     } else {
@@ -471,9 +471,7 @@ pub fn chip(ui: &mut Ui, pal: &Pal, label: &str, selected: bool) -> Response {
         p.rect_filled(rr, r, fill);
         p.rect_stroke(rr, r, Stroke::new(1.0, stroke), StrokeKind::Inside);
     }
-    let fs = 12.5 * (sx + sy) * 0.5;
-    p.text(rect.center(), Align2::CENTER_CENTER, label, theme::regular(fs), lerp_color(pal.text2, pal.text, t.max(h)));
-    let _ = font;
+    p.text(rect.center(), Align2::CENTER_CENTER, label, font, lerp_color(pal.text2, pal.text, t.max(h)));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -497,7 +495,7 @@ pub fn toggle(ui: &mut Ui, pal: &Pal, on: &mut bool) -> Response {
         let off_t = if pal.dark { Color32::from_black_alpha(50) } else { Color32::from_black_alpha(18) };
         let on_t = pal.accent_alpha(if pal.dark { 150 } else { 170 });
         glass::fill_vgrad(p, &pts, lerp_color(off_t, on_t, t), lerp_color(Color32::from_white_alpha(8), pal.accent_alpha(90), t));
-        let (hi, lo) = if pal.dark { (Color32::from_white_alpha(14), Color32::from_white_alpha(60)) } else { (Color32::from_black_alpha(12), Color32::WHITE) };
+        let (hi, lo) = if pal.dark { (Color32::from_white_alpha(20), Color32::from_white_alpha(20)) } else { (Color32::from_black_alpha(14), Color32::from_black_alpha(14)) };
         glass::rim(p, &pts, rect.center(), 1.0, hi, lo);
         let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
         let touch = glass::touch(ui, resp.id, resp.hovered(), resp.is_pointer_button_down_on());
@@ -722,9 +720,10 @@ pub fn digits(ui: &Ui, center: Pos2, text: &str, font: FontId, color: Color32) {
 }
 
 /// A soft card with rounded corners.
-pub fn card(ui: &Ui, pal: &Pal, rect: Rect) {
+pub fn card(ui: &Ui, pal: &Pal, key: &str, rect: Rect) {
     if pal.glass {
-        let id = Id::new(("card", (rect.top() / 8.0) as i32));
+        // a fixed key per card: resizing must not mint new state entries
+        let id = Id::new(("card", key));
         let over = ui.rect_contains_pointer(rect);
         let mut t = glass::touch(ui, id, over, over && ui.input(|i| i.pointer.primary_down()));
         t.glow *= 0.5;

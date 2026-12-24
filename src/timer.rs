@@ -174,6 +174,8 @@ pub fn spawn_waker(h: Handle, ctx: egui::Context) {
                 if let Countdown::Running { end, total } = g.countdown {
                     if now_i >= end {
                         g.ends += 1;
+                        // ended long ago (the PC was asleep): say when, without chiming now
+                        let late = now_i.duration_since(end) > Duration::from_secs(120);
                         let (accent, dark) = (g.accent, g.dark);
                         let toast = |title: String, body: String| toast::Toast { title, body, accent, dark };
                         let min = |m: u32| Duration::from_secs(m as u64 * 60);
@@ -183,7 +185,9 @@ pub fn spawn_waker(h: Handle, ctx: egui::Context) {
                                 if last {
                                     g.cycle = None;
                                     g.countdown = Countdown::Done { total };
-                                    chimes = chimes.max(3);
+                                    if !late {
+                                        chimes = chimes.max(3);
+                                    }
                                     crate::platform::flash(g.hwnd);
                                     fire.push(toast(
                                         t("专注完成", "Focus done").into(),
@@ -217,9 +221,18 @@ pub fn spawn_waker(h: Handle, ctx: egui::Context) {
                             }
                             None => {
                                 g.countdown = Countdown::Done { total };
-                                chimes = chimes.max(3);
+                                if !late {
+                                    chimes = chimes.max(3);
+                                }
                                 crate::platform::flash(g.hwnd);
-                                let body = if en() { format!("{} timer finished", fmt_dur(total)) } else { format!("{} 倒计时结束", fmt_dur(total)) };
+                                let body = if late {
+                                    let at = (Local::now() - CDur::from_std(now_i.duration_since(end)).unwrap_or_default()).format("%H:%M").to_string();
+                                    if en() { format!("{} timer ended at {}", fmt_dur(total), at) } else { format!("{} 倒计时已于 {} 结束", fmt_dur(total), at) }
+                                } else if en() {
+                                    format!("{} timer finished", fmt_dur(total))
+                                } else {
+                                    format!("{} 倒计时结束", fmt_dur(total))
+                                };
                                 fire.push(toast(t("时间到", "Time's up").into(), body));
                             }
                         }
@@ -295,7 +308,10 @@ pub fn to_saved(c: Countdown) -> Option<(i64, u64, Option<u64>)> {
     let now_ms = Local::now().timestamp_millis();
     match c {
         Countdown::Running { end, total } => {
-            Some((now_ms + end.saturating_duration_since(now_i).as_millis() as i64, total.as_secs(), None))
+            // whole seconds: the two clocks are read a moment apart, and a jittering value
+            // would make every snapshot look changed
+            let end_ms = now_ms + end.saturating_duration_since(now_i).as_millis() as i64;
+            Some(((end_ms + 500) / 1000 * 1000, total.as_secs(), None))
         }
         Countdown::Paused { left, total } => Some((0, total.as_secs(), Some(left.as_millis() as u64))),
         _ => None,

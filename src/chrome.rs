@@ -1,4 +1,4 @@
-//! Window chrome drawn by us: title bar, resize grips, and the compact "mini clock" view.
+//! Window chrome drawn by us: title bar and the compact "mini clock" view.
 
 use crate::glass;
 use crate::i18n::{self, en, t};
@@ -7,15 +7,21 @@ use crate::timer::{fmt_dur, fmt_hm, next_at, Countdown};
 use crate::ui::View;
 use crate::widgets::{self, lerp_color};
 use chrono::{Local, Timelike};
-use egui::viewport::{ResizeDirection, WindowLevel};
+use egui::viewport::WindowLevel;
 use egui::{Align2, Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, ViewportCommand};
 use std::time::{Duration, Instant};
 
 pub const TITLE_H: f32 = 40.0;
 pub const FULL_SIZE: Vec2 = Vec2::new(380.0, 640.0);
-pub const MINI_SIZE: Vec2 = Vec2::new(168.0, 68.0);
-/// click-through: width of the edge band that still catches the mouse (logical px)
+pub const MINI_SIZE: Vec2 = Vec2::new(176.0, 78.0);
+/// room around the mini clock for its own soft shadow (logical px)
+pub const SHADOW_PAD: f32 = 5.0;
+/// resize band along the window edge (logical px); wider in click-through mode, where it is
+/// the only part of the window that still catches the mouse
 pub const BAND: f32 = 9.0;
+pub const EDGE: f32 = 6.0;
+/// corners are grabbed from further along each side
+pub const CORNER: f32 = 14.0;
 pub const MINI_MIN_OPACITY: f32 = 0.05;
 pub const BIG_MIN_OPACITY: f32 = 0.4;
 
@@ -166,32 +172,6 @@ impl View {
         }
     }
 
-    /// Edge grips so the borderless window can still be resized. Left button only: the system
-    /// resize loop runs until the button that started it is released, so a right-press must never start it.
-    pub fn grips(&mut self, ui: &mut Ui, r: Rect) {
-        let g = if self.passthrough { BAND } else { 5.0 };
-        let c = if self.passthrough { BAND + 6.0 } else { 12.0 };
-        let zones = [
-            (Rect::from_min_max(r.left_top(), Pos2::new(r.left() + c, r.top() + g)), ResizeDirection::NorthWest, CursorIcon::ResizeNwSe),
-            (Rect::from_min_max(Pos2::new(r.right() - c, r.top()), Pos2::new(r.right(), r.top() + g)), ResizeDirection::NorthEast, CursorIcon::ResizeNeSw),
-            (Rect::from_min_max(Pos2::new(r.left(), r.bottom() - c), Pos2::new(r.left() + c, r.bottom())), ResizeDirection::SouthWest, CursorIcon::ResizeNeSw),
-            (Rect::from_min_max(Pos2::new(r.right() - c, r.bottom() - c), r.right_bottom()), ResizeDirection::SouthEast, CursorIcon::ResizeNwSe),
-            (Rect::from_min_max(r.left_top(), Pos2::new(r.left() + g, r.bottom())), ResizeDirection::West, CursorIcon::ResizeHorizontal),
-            (Rect::from_min_max(Pos2::new(r.right() - g, r.top()), r.right_bottom()), ResizeDirection::East, CursorIcon::ResizeHorizontal),
-            (Rect::from_min_max(Pos2::new(r.left(), r.bottom() - g), r.right_bottom()), ResizeDirection::South, CursorIcon::ResizeVertical),
-            (Rect::from_min_max(r.left_top(), Pos2::new(r.right(), r.top() + if self.passthrough { BAND } else { 3.0 })), ResizeDirection::North, CursorIcon::ResizeVertical),
-        ];
-        for (i, (zone, dir, cur)) in zones.into_iter().enumerate() {
-            let resp = ui.interact(zone, Id::new(("grip", i)), Sense::drag());
-            if resp.hovered() || resp.dragged() {
-                ui.ctx().set_cursor_icon(cur);
-            }
-            if resp.drag_started_by(egui::PointerButton::Primary) && ui.input(|i| i.pointer.primary_down() && !i.pointer.secondary_down()) {
-                ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(dir));
-            }
-        }
-    }
-
     /// The small view: one big number fitted edge to edge, one quiet line under it when there is room.
     pub fn compact_ui(&mut self, ui: &mut Ui, r: Rect) {
         let pal = self.pal;
@@ -202,10 +182,19 @@ impl View {
         let ghost = ctx.animate_bool_with_time(Id::new("ghost"), self.ghost, 0.18);
         // the background may all but vanish; the digits keep a readable floor
         let bg_a = o * (1.0 - 0.9 * ghost);
-        // below ~15 % the digits get a soft halo so they stay legible on any wallpaper
+        // below ~15 % the digits get an edge so they stay legible on any wallpaper
         let halo = ((0.15 - o) / 0.08).clamp(0.0, 1.0) * (1.0 - ghost);
-        let text_a = (0.45 + 0.55 * o).max(0.5 + 0.22 * halo) * (1.0 - 0.78 * ghost);
+        let text_a = (0.45 + 0.55 * o).max(0.5 + 0.3 * halo) * (1.0 - 0.78 * ghost);
 
+        // our own soft shadow in a thin transparent margin: much lighter than the system one,
+        // and gone entirely when switched off (the window then is just the clock)
+        let r = if self.shadow { r.shrink(SHADOW_PAD) } else { r };
+        let sh = if self.shadow { ((o - 0.3) / 0.3).clamp(0.0, 1.0) * (1.0 - ghost) } else { 0.0 };
+        if sh > 0.0 {
+            let a = if pal.dark { 78.0 } else { 26.0 } * sh;
+            let shadow = egui::epaint::Shadow { offset: [0, 1], blur: 8, spread: 0, color: Color32::from_black_alpha(a as u8) };
+            ui.painter().add(shadow.as_shape(r, 8));
+        }
         let bg = ui.interact(r, Id::new("compact-bg"), Sense::click_and_drag());
         // the clock is glass too: light follows the pointer, a press gives a little
         let touch = glass::touch(ui, bg.id, bg.hovered() && !self.passthrough, bg.is_pointer_button_down_on() && !self.passthrough);
@@ -273,8 +262,12 @@ impl View {
                 };
                 let t = now_t as f32;
                 let resting = matches!(self.cycle(), Some(c) if c.phase == crate::timer::Phase::Rest);
-                let col = if done {
+                let age = crate::ui::done_age(&ctx, done);
+                let pulsing = age < crate::ui::PULSE_SECS;
+                let col = if pulsing {
                     lerp_color(pal.accent, pal.text, 0.5 + 0.5 * (t * 3.2).sin())
+                } else if done {
+                    pal.accent
                 } else if running {
                     pal.text
                 } else {
@@ -305,9 +298,14 @@ impl View {
                         self.set_countdown(next);
                     }
                 }
-                let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-                if running || done {
-                    ctx.request_repaint_after(Duration::from_millis(if done { 50 } else if focused { 100 } else { 250 }));
+                if pulsing {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                } else if running {
+                    // the digits change on the second; the bar only when it moves a pixel
+                    let to_tick = left.subsec_millis() as u64 + 5;
+                    let bar_px = ((r.width() - 16.0) * ctx.pixels_per_point()).max(1.0);
+                    let px_ms = (total.as_millis() as f32 / bar_px) as u64;
+                    ctx.request_repaint_after(Duration::from_millis(to_tick.min(px_ms.max(250))));
                 }
                 let text = fmt_dur(if done { Duration::ZERO } else { left + Duration::from_millis(999) });
                 (text, sub, col, if resting { pal.rest } else { pal.text3 }, Some((frac, resting)))
@@ -344,35 +342,32 @@ impl View {
         let w100 = widgets::digits_width(ui, &main, theme::light(100.0));
         // Noto's digits are ~0.72 em tall and sit ~0.06 em below the line-box centre
         let two_lines = r.height() >= 58.0;
-        let small = (r.height() * 0.16).clamp(9.5, 13.0);
+        let small = theme::quant((r.height() * 0.16).clamp(9.5, 13.0), ctx.pixels_per_point(), 1.0);
         let gap = if two_lines { small * 1.5 } else { 0.0 };
         let pad = (r.height() * 0.12).clamp(3.0, 10.0);
         let avail_h = (r.height() - gap - pad * 2.0).max(8.0);
-        let big = ((r.width() - 12.0) * 100.0 / w100).min(avail_h / 0.74).clamp(10.0, 220.0);
+        let big = theme::quant(((r.width() - 12.0) * 100.0 / w100).min(avail_h / 0.74).clamp(10.0, 220.0), ctx.pixels_per_point(), 2.0);
         let block = big * 0.74 + gap;
         let top = r.center().y - block * 0.5;
         let main_y = top + big * 0.37 - big * 0.06;
-        let halo_col = if pal.dark { Color32::from_black_alpha(150) } else { Color32::from_white_alpha(235) };
+        // faint clock: a thin bevel on one side of the strokes, not a ring around them.
+        // Light digits catch a lemon-tinted edge above-left, dark digits a white edge below.
+        let (edge, dir) = if pal.dark {
+            (Color32::from_rgb(255, 236, 110), Vec2::new(-0.55, -0.85))
+        } else {
+            (Color32::WHITE, Vec2::new(0.25, 1.0))
+        };
         if halo > 0.0 {
-            // soft outline: faint copies of the digits stamped around them in the opposite tone.
-            // Each copy is weak so they only add up to a glow at the rim.
-            ui.set_opacity(1.0);
-            let hc = halo_col.gamma_multiply(0.16 * halo);
-            let rad = (big / 50.0).clamp(1.0, 2.0);
-            for k in 0..8 {
-                let a = k as f32 * std::f32::consts::FRAC_PI_4;
-                widgets::digits(ui, Pos2::new(r.center().x + rad * a.cos(), main_y + rad * a.sin()), &main, theme::light(big), hc);
-            }
-            ui.set_opacity(text_a);
+            // one faint copy nudged under the digits: only a hairline sliver shows past the strokes
+            let d = (big / 60.0).clamp(0.6, 1.1);
+            let a = if pal.dark { 0.42 } else { 0.7 };
+            widgets::digits(ui, Pos2::new(r.center().x, main_y) + dir * d, &main, theme::light(big), edge.gamma_multiply((a * halo / text_a.max(0.1)).min(1.0)));
         }
         widgets::digits(ui, Pos2::new(r.center().x, main_y), &main, theme::light(big), main_col);
         if two_lines {
             let at = Pos2::new(r.center().x, top + big * 0.74 + small * 0.85);
             if halo > 0.0 {
-                let hc = halo_col.gamma_multiply(0.14 * halo / text_a);
-                for d in [Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(0.0, -1.0)] {
-                    p.text(at + d, Align2::CENTER_CENTER, &sub, theme::regular(small), hc);
-                }
+                p.text(at + dir * 0.6, Align2::CENTER_CENTER, &sub, theme::regular(small), edge.gamma_multiply((0.3 * halo / text_a).min(1.0)));
             }
             p.text(at, Align2::CENTER_CENTER, sub, theme::regular(small), sub_col);
         }

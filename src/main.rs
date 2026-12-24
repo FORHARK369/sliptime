@@ -5,8 +5,11 @@ mod alert;
 #[cfg(windows)]
 mod app;
 mod chrome;
+mod damage;
 mod drops;
 mod glass;
+#[cfg(all(windows, feature = "gpu"))]
+mod gpu;
 mod i18n;
 mod icon;
 mod menu;

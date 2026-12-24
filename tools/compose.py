@@ -48,6 +48,9 @@ def place(canvas, wall, win, x, y, dark, glass, radius=16, raw=False):
     ImageDraw.Draw(sh).rounded_rectangle([60, 70, 60 + w, 70 + h], radius, fill=(0, 0, 0, 0 if raw else 60))
     sh = sh.filter(ImageFilter.GaussianBlur(24))
     canvas.alpha_composite(sh, (x - 60, y - 60))
+    if raw:  # draws its own edge and shadow
+        canvas.paste(back, (x, y))
+        return
     canvas.paste(back, (x, y), mask)
     ImageDraw.Draw(canvas).rounded_rectangle([x, y, x + w - 1, y + h - 1], radius,
         outline=(255, 255, 255, 40) if dark else (0, 0, 0, 40), width=2)

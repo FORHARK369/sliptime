@@ -2,7 +2,7 @@
 //! for pixels, GDI to put them on screen. No GPU context is ever created.
 
 use crate::menu::{self, Msg};
-use crate::platform;
+use crate::platform::{self, HT_CLIENT, HT_NOWHERE};
 use crate::raster::Raster;
 use crate::theme::{self, Pal};
 use crate::timer::{self, SleepCfg};
@@ -55,39 +55,81 @@ fn load() -> Saved {
         .unwrap_or_default()
 }
 
+/// How long the UI must sit still (no input, no animation) before scratch memory is
+/// handed back to the OS.
+const IDLE_TRIM: Duration = Duration::from_millis(1500);
+
 struct Surface {
     window: Arc<Window>,
     hwnd: isize,
     state: egui_winit::State,
     info: ViewportInfo,
     raster: Raster,
+    damage: crate::damage::Damage,
+    #[cfg(feature = "gpu")]
+    gl: Option<crate::gpu::Gl>,
     next: Option<Instant>,
     last: Instant,
+    /// shortest gap between two animation frames
+    min_frame: Duration,
+    /// last frame with input or a running animation
+    active: Instant,
+    idle_trimmed: bool,
 }
 
 impl Surface {
     fn new(ctx: &Context, window: Window) -> Self {
         let window = Arc::new(window);
         let hwnd = platform::hwnd_of(&*window);
-        let state = egui_winit::State::new(ctx.clone(), ViewportId::ROOT, &*window, Some(window.scale_factor() as f32), window.theme(), Some(8192));
+        // the font atlas is as wide as this; 2048 keeps it (and its copy here) small
+        let state = egui_winit::State::new(ctx.clone(), ViewportId::ROOT, &*window, Some(window.scale_factor() as f32), window.theme(), Some(2048));
         let mut info = ViewportInfo::default();
         egui_winit::update_viewport_info(&mut info, ctx, &window, true);
-        Self { window, hwnd, state, info, raster: Raster::default(), next: None, last: Instant::now() }
+        let now = Instant::now();
+        Self {
+            window,
+            hwnd,
+            state,
+            info,
+            raster: Raster::default(),
+            damage: Default::default(),
+            #[cfg(feature = "gpu")]
+            gl: None,
+            next: None,
+            last: now,
+            min_frame: Duration::from_millis(16),
+            active: now,
+            idle_trimmed: true,
+        }
     }
 
+    /// Ask for a frame after `d`, never sooner than the frame-rate cap allows
+    /// (there is no vsync pacing us).
     fn schedule(&mut self, d: Duration, focused: bool) {
-        // cap animation at 60 fps (30 when in the background): there is no vsync to pace us
-        let min = Duration::from_millis(if focused { 16 } else { 33 });
+        let min = if focused { self.min_frame } else { self.min_frame.max(Duration::from_millis(33)) };
         let at = if d.is_zero() { self.last + min } else { Instant::now() + d.max(min) };
         self.next = Some(self.next.map_or(at, |n| n.min(at)));
     }
 
-    /// Run one egui pass, rasterize and present. Returns the viewport commands.
+    /// Next frame must repaint everything (resized, shown again, backend changed).
+    fn invalidate(&mut self) {
+        self.damage.invalidate();
+    }
+
+    /// Release what an idle window does not need: worker threads, spare capacity.
+    fn trim(&mut self) {
+        self.raster.release_workers();
+        self.damage.shrink();
+        self.idle_trimmed = true;
+    }
+
+    /// Run one egui pass, paint what changed and present. Returns the viewport commands.
     fn frame(&mut self, ctx: &Context, mut ui_fn: impl FnMut(&mut egui::Ui)) -> (Vec<ViewportCommand>, Duration) {
         self.last = Instant::now();
         self.next = None;
         egui_winit::update_viewport_info(&mut self.info, ctx, &self.window, false);
         let mut raw = self.state.take_egui_input(&self.window);
+        let had_input = !raw.events.is_empty();
         raw.viewports = std::iter::once((ViewportId::ROOT, self.info.clone())).collect();
         let mut out = ctx.run_ui(raw, |ui| ui_fn(ui));
         self.state.handle_platform_output(&self.window, std::mem::take(&mut out.platform_output));
@@ -95,13 +137,40 @@ impl Surface {
             Some(vo) => (vo.commands, vo.repaint_delay),
             None => (Vec::new(), Duration::MAX),
         };
+        if had_input || delay < Duration::from_millis(60) {
+            self.active = self.last;
+            self.idle_trimmed = false;
+        }
 
         let size = self.window.inner_size();
+        let (w, h) = (size.width as usize, size.height as usize);
+        let ppp = out.pixels_per_point;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32) / ppp);
+        if !out.textures_delta.is_empty() || w != self.raster.w || h != self.raster.h {
+            self.damage.invalidate();
+        }
+        let shapes = std::mem::take(&mut out.shapes);
+        let dirty = self.damage.diff(&shapes, screen);
+        #[cfg(feature = "gpu")]
+        if let Some(gl) = &mut self.gl {
+            // the GPU redraws whole frames; it only skips the ones where nothing changed
+            // (a texture update always counts as a change)
+            if dirty.is_some() {
+                let prims = ctx.tessellate(shapes, ppp);
+                gl.paint(w as u32, h as u32, ppp, &prims, &out.textures_delta);
+            }
+            self.raster.w = w;
+            self.raster.h = h;
+            return (commands, delay);
+        }
         self.raster.set_textures(&out.textures_delta);
-        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        self.raster.paint(size.width as usize, size.height as usize, out.pixels_per_point, &prims);
+        if let Some(d) = dirty {
+            let shapes = crate::damage::touching(shapes, d);
+            let prims = ctx.tessellate(shapes, ppp);
+            self.raster.paint(w, h, ppp, &prims, Some(crate::damage::to_px(d, ppp, w, h)));
+            platform::present(self.hwnd, self.raster.w, self.raster.h, &self.raster.buf);
+        }
         self.raster.free_textures(&out.textures_delta);
-        platform::present(self.hwnd, self.raster.w, self.raster.h, &self.raster.buf);
         (commands, delay)
     }
 }
@@ -112,6 +181,7 @@ struct Popup {
     model: menu::Model,
     focused_once: bool,
     close: bool,
+    opened: Instant,
 }
 
 pub struct App {
@@ -160,11 +230,12 @@ pub fn run(show_handle: isize, start_hidden: bool) {
     }
 
     let saved = load();
+    platform::refresh_autostart();
     let system_zh = platform::system_zh();
     let lang = saved.lang.unwrap_or(0).min(2);
     crate::i18n::set_en(crate::i18n::resolve(lang, system_zh));
     let accent = platform::accent().unwrap_or([0, 120, 212]);
-    let style = saved.style.unwrap_or(1).min(1);
+    let style = saved.style.unwrap_or(0).min(1);
     let sleep = saved.sleep.unwrap_or_default();
     let h = timer::new(sleep);
     if let Some(r) = saved.running {
@@ -275,11 +346,16 @@ impl App {
         if s == self.saved {
             return;
         }
+        // write a temp file and rename it over the old one: a crash mid-write never
+        // leaves a truncated state.json behind
         if let (Some(p), Ok(json)) = (state_path(), serde_json::to_string(&s)) {
             if let Some(d) = p.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
-            let _ = std::fs::write(p, json);
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
         }
         self.saved = s;
     }
@@ -291,12 +367,14 @@ impl App {
     fn show(&mut self) {
         self.visible = true;
         self.trimmed = false;
-        if let Some(m) = &self.main {
+        if let Some(m) = &mut self.main {
+            m.invalidate();
             m.window.set_visible(true);
             m.window.set_minimized(false);
             m.window.focus_window();
-            m.window.request_redraw();
         }
+        // first frame right away, so the window never shows an empty backdrop
+        self.paint_main();
     }
 
     fn hide(&mut self) {
@@ -304,12 +382,14 @@ impl App {
         if let Some(m) = &mut self.main {
             m.window.set_visible(false);
             m.raster.release();
+            m.invalidate();
         }
         self.save_now();
     }
 
     fn set_passthrough(&mut self, on: bool) {
         self.view.passthrough = on;
+        platform::set_wide_band(on);
         self.view.edge_hot = false;
         self.view.ghost = false;
         self.apply_layer();
@@ -363,7 +443,7 @@ impl App {
         }
         let scale = m.window.scale_factor() as f32;
         let (anchor, above) = if self.visible {
-            (platform::window_rect(m.hwnd), false)
+            (self.mini_body(), false)
         } else {
             let (_, _, wr, wb) = platform::work_area_at(0, 0);
             let s = |v: f32| (v * scale) as i32;
@@ -376,11 +456,20 @@ impl App {
     }
 
     fn drops_anchor_moved(&mut self) {
-        if let (Some(d), Some(m)) = (&mut self.drops, &self.main) {
+        let body = self.mini_body();
+        if let Some(d) = &mut self.drops {
             if self.visible && self.view.compact {
-                d.moved(platform::window_rect(m.hwnd), false);
+                d.moved(body, false);
             }
         }
+    }
+
+    /// Screen rect of the mini clock itself (inside its shadow margin).
+    fn mini_body(&self) -> (i32, i32, i32, i32) {
+        let Some(m) = &self.main else { return (0, 0, 0, 0) };
+        let (l, t, r, b) = platform::window_rect(m.hwnd);
+        let pad = if self.view.shadow { (crate::chrome::SHADOW_PAD as f64 * m.window.scale_factor()).round() as i32 } else { 0 };
+        (l + pad, t + pad, r - pad, b - pad)
     }
 
     fn paint_drops(&mut self) {
@@ -572,14 +661,16 @@ impl App {
         }
         let s = Surface::new(&ctx, window);
         platform::strip_caption(s.hwnd);
-        platform::apply_backdrop(s.hwnd, self.view.pal.dark, 3, true);
+        platform::apply_backdrop(s.hwnd, self.view.pal.dark, 3);
         s.window.set_visible(true);
         s.window.focus_window();
-        s.window.request_redraw();
-        self.popup = Some(Popup { s, ctx, model, focused_once: false, close: false });
+        platform::force_foreground(s.hwnd);
+        self.popup = Some(Popup { s, ctx, model, focused_once: false, close: false, opened: Instant::now() });
+        // paint in the same turn as showing: no empty first frame
+        self.paint_popup(el);
     }
 
-    fn paint_main(&mut self, el: &ActiveEventLoop) {
+    fn paint_main(&mut self) {
         let dark = self.want_dark();
         let Some(m) = self.main.as_mut() else { return };
         if !self.visible {
@@ -596,20 +687,26 @@ impl App {
         let view = &mut self.view;
         let mut title = String::new();
         let (cmds, delay) = m.frame(&self.ctx, |ui| title = view.draw(ui));
+        // settings only change through input: save a moment after it, not on every frame
+        if m.active == m.last {
+            self.save_at.get_or_insert(Instant::now() + Duration::from_secs(2));
+        }
         let focused = m.window.has_focus();
         if delay != Duration::MAX {
             m.schedule(delay, focused);
         }
-        // the mini view paints its own (adjustable) background, so the OS backdrop steps aside;
-        // its shadow goes too once the clock is faint, or when switched off
-        let mini_shadow = self.view.shadow && self.view.opacity >= 0.5;
-        if self.compact_applied != Some((self.view.compact, mini_shadow)) {
+        // the mini view paints its own (adjustable) background and its own light shadow,
+        // so the OS backdrop and system shadow step aside
+        if self.compact_applied != Some((self.view.compact, self.view.shadow)) {
             let v = &mut self.view;
             let kind = if v.compact { 1 } else if v.style == 1 { 3 } else { 2 };
-            v.translucent = platform::apply_backdrop(m.hwnd, dark, kind, mini_shadow);
-            self.compact_applied = Some((v.compact, mini_shadow));
+            v.translucent = platform::apply_backdrop(m.hwnd, dark, kind);
+            self.compact_applied = Some((v.compact, v.shadow));
+            m.invalidate();
             m.window.request_redraw();
         }
+        // the mini clock animates at a lower rate than the full window
+        m.min_frame = Duration::from_millis(if self.view.compact { 25 } else { 16 });
         if !self.view.compact {
             let s = m.window.inner_size().to_logical::<f32>(m.window.scale_factor());
             if s.width >= 330.0 && s.height >= 560.0 {
@@ -662,8 +759,6 @@ impl App {
         if close {
             let _ = self.tx.send(Msg::Hide);
         }
-        self.save_at.get_or_insert(Instant::now() + Duration::from_secs(2));
-        let _ = el;
     }
 
     fn paint_popup(&mut self, el: &ActiveEventLoop) {
@@ -715,12 +810,15 @@ impl App {
             self.next_poll = None;
             return;
         }
-        self.next_poll = Some(Instant::now() + Duration::from_millis(50));
         let (x, y) = platform::cursor_pos();
         let (l, t, r, b) = platform::window_rect(m.hwnd);
-        let band = (crate::chrome::BAND as f64 * m.window.scale_factor()) as i32;
-        let inside = x >= l && x < r && y >= t && y < b;
-        let hot = inside && (x < l + band || x >= r - band || y < t + band || y >= b - band);
+        // poll briskly only while the cursor is near the clock
+        let near = (48.0 * m.window.scale_factor()) as i32;
+        let close = x >= l - near && x < r + near && y >= t - near && y < b + near;
+        self.next_poll = Some(Instant::now() + Duration::from_millis(if close { 50 } else { 400 }));
+        let ht = platform::edge_hit(m.hwnd, x, y);
+        let inside = ht != HT_NOWHERE;
+        let hot = inside && ht != HT_CLIENT;
         let ghost = inside && !hot && self.pass_until.is_none();
         if hot != self.view.edge_hot || ghost != self.view.ghost {
             self.view.edge_hot = hot;
@@ -752,6 +850,25 @@ impl ApplicationHandler<Wake> for App {
         if self.view.pinned {
             vb = vb.with_window_level(egui::WindowLevel::AlwaysOnTop);
         }
+        #[cfg(feature = "gpu")]
+        let (window, gl) = {
+            let attrs = egui_winit::create_winit_window_attributes(&self.ctx, vb.clone());
+            match crate::gpu::create(el, attrs) {
+                Some((w, gl)) => {
+                    egui_winit::apply_viewport_builder_to_window(&self.ctx, &w, &vb);
+                    (w, Some(gl))
+                }
+                // no usable OpenGL: fall back to the CPU path
+                None => match egui_winit::create_window(&self.ctx, el, &vb) {
+                    Ok(w) => (w, None),
+                    Err(_) => {
+                        el.exit();
+                        return;
+                    }
+                },
+            }
+        };
+        #[cfg(not(feature = "gpu"))]
         let Ok(window) = egui_winit::create_window(&self.ctx, el, &vb) else {
             el.exit();
             return;
@@ -766,14 +883,30 @@ impl ApplicationHandler<Wake> for App {
                 window.set_outer_position(PhysicalPosition::new(x, y));
             }
         }
-        let s = Surface::new(&self.ctx, window);
+        #[allow(unused_mut)]
+        let mut s = Surface::new(&self.ctx, window);
+        #[cfg(feature = "gpu")]
+        {
+            s.gl = gl;
+        }
         platform::strip_caption(s.hwnd);
+        {
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            platform::install_hit_test(s.hwnd, move |x, y| {
+                let _ = tx.send(Msg::Menu(x, y));
+                ctx.request_repaint();
+            });
+        }
         self.view.h.0.lock().unwrap().hwnd = s.hwnd;
-        if self.visible {
+        let show = self.visible;
+        if show {
             s.window.set_visible(true);
-            s.window.request_redraw();
         }
         self.main = Some(s);
+        if show {
+            self.paint_main();
+        }
         self.tray = build_tray(&self.ctx, self.tx.clone(), accent);
         let _ = self.show_handle;
     }
@@ -813,20 +946,32 @@ impl ApplicationHandler<Wake> for App {
                     let _ = self.tx.send(Msg::Hide);
                     self.wake();
                 }
-                WindowEvent::RedrawRequested => self.paint_main(el),
+                WindowEvent::RedrawRequested => self.paint_main(),
                 // one click (finish button or anywhere) and click-through comes back
                 WindowEvent::MouseInput { state: winit::event::ElementState::Released, .. } if self.pass_until.is_some() => {
                     m.window.request_redraw();
                     self.resume_passthrough();
                 }
-                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(false) => {
+                    m.invalidate();
                     m.window.request_redraw();
+                    self.save_at.get_or_insert(Instant::now() + Duration::from_secs(2));
                     self.drops_anchor_moved();
                 }
-                WindowEvent::Moved(_) => self.drops_anchor_moved(),
+                WindowEvent::Moved(_) => {
+                    self.drops_anchor_moved();
+                    self.save_at.get_or_insert(Instant::now() + Duration::from_secs(2));
+                }
+                // input goes through the frame cap (a fast mouse would otherwise drive a frame
+                // per event); a frame where nothing visible changed is skipped after the egui pass
                 _ => {
                     if resp.repaint {
-                        m.window.request_redraw();
+                        if m.last.elapsed() >= m.min_frame {
+                            m.window.request_redraw();
+                        } else {
+                            let f = m.window.has_focus();
+                            m.schedule(Duration::ZERO, f);
+                        }
                     }
                 }
             }
@@ -840,7 +985,11 @@ impl ApplicationHandler<Wake> for App {
                 WindowEvent::CloseRequested => self.popup = None,
                 _ => {
                     if resp.repaint {
-                        p.s.window.request_redraw();
+                        if p.s.last.elapsed() >= p.s.min_frame {
+                            p.s.window.request_redraw();
+                        } else {
+                            p.s.schedule(Duration::ZERO, true);
+                        }
                     }
                 }
             }
@@ -871,6 +1020,18 @@ impl ApplicationHandler<Wake> for App {
                     m.window.request_redraw();
                 } else if self.visible {
                     min(t);
+                }
+            }
+        }
+        // a menu that never got focus (the foreground lock refused it) still closes on the
+        // first click elsewhere
+        if let Some(p) = &self.popup {
+            if !p.focused_once && now.duration_since(p.opened) > Duration::from_millis(300) {
+                let (x, y) = platform::cursor_pos();
+                if platform::mouse_down() && platform::edge_hit(p.s.hwnd, x, y) == HT_NOWHERE {
+                    self.popup = None;
+                } else {
+                    min(now + Duration::from_millis(50));
                 }
             }
         }
@@ -910,6 +1071,25 @@ impl ApplicationHandler<Wake> for App {
         if !self.visible && self.popup.is_none() && !self.trimmed {
             self.trimmed = true;
             platform::trim_memory();
+        }
+        // shown, but nothing has moved for a moment: drop scratch memory and trim once
+        if let Some(m) = &mut self.main {
+            if self.visible && !m.idle_trimmed {
+                let at = m.active + IDLE_TRIM;
+                if at <= now {
+                    m.trim();
+                    if self.popup.is_none() {
+                        platform::trim_memory();
+                    }
+                    #[cfg(debug_assertions)]
+                    {
+                        let (private, peak, ws) = platform::memory_use();
+                        eprintln!("memory: private {} KB, peak {} KB, working set {} KB", private / 1024, peak / 1024, ws / 1024);
+                    }
+                } else {
+                    min(at);
+                }
+            }
         }
         el.set_control_flow(match wait {
             Some(t) => ControlFlow::WaitUntil(t),

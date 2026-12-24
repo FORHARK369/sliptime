@@ -1,6 +1,6 @@
 [package]
 name = "sliptime"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Lightweight Windows countdown, focus timer and sleep reminder with a floating mini clock"
 license = "MIT"
@@ -11,7 +11,17 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
+
+[features]
+# OpenGL renderer instead of the CPU rasterizer: smoother animation, more memory.
+gpu = ["dep:egui_glow", "dep:glutin", "dep:glutin-winit"]
+
 [target.'cfg(windows)'.dependencies]
+egui_glow = { version = "0.38", default-features = false, optional = true }
+glutin = { version = "0.32", default-features = false, features = ["wgl"], optional = true }
+glutin-winit = { version = "0.5", default-features = false, features = ["wgl"], optional = true }
 tray-icon = { version = "0.29", default-features = false }
 raw-window-handle = "0.6"
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
@@ -30,6 +40,8 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Threading",
   "Win32_Security",
   "Win32_Globalization",
+  "Win32_System_Memory",
+  "Win32_System_ProcessStatus",
 ] }
 
 [profile.release]

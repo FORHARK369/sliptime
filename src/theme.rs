@@ -85,6 +85,13 @@ impl Pal {
 pub const LIGHT: &str = "light";
 pub const MEDIUM: &str = "medium";
 
+/// Snap an animated or fitted font size to whole physical pixels (`step` of them). Every
+/// distinct size rasterizes its own glyphs into the font atlas, so continuous sizes would
+/// keep filling it.
+pub fn quant(size: f32, ppp: f32, step: f32) -> f32 {
+    ((size * ppp / step).round() * step).max(1.0) / ppp
+}
+
 pub fn regular(size: f32) -> FontId {
     FontId::proportional(size)
 }

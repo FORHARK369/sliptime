@@ -6,7 +6,7 @@ on:
   pull_request:
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 jobs:
   windows:
     runs-on: windows-latest
@@ -19,11 +19,30 @@ jobs:
           mkdir dist
           copy target\release\sliptime.exe dist\SlipTime.exe
         shell: cmd
+      - run: cargo build --release --locked --features gpu
+      - run: copy target\release\sliptime.exe dist\SlipTime-GPU.exe
+        shell: cmd
+      - run: |
+          Get-ChildItem dist\*.exe | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } | Out-File -Encoding ascii dist\SHA256SUMS.txt
+        shell: pwsh
       - uses: actions/upload-artifact@v4
         with:
           name: SlipTime-windows-x64
-          path: dist/SlipTime.exe
-      - if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+          path: dist/*
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
         with:
-          files: dist/SlipTime.exe
+          name: SlipTime-windows-x64
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/SlipTime.exe
+            dist/SlipTime-GPU.exe
+            dist/SHA256SUMS.txt

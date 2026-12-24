@@ -12,11 +12,13 @@ const PRESETS: [u32; 4] = [1, 25, 45, 120];
 const COMBOS: [(u32, u32, &str); 4] = [(25, 5, "25 + 5"), (45, 10, "45 + 10"), (50, 10, "50 + 10"), (90, 20, "90 + 20")];
 const LEADS: [u32; 3] = [0, 10, 30];
 
-fn lead_label(m: u32) -> String {
-    match (m, en()) {
-        (0, _) => t("准时", "On time").into(),
-        (m, true) => format!("{m} min early"),
-        (m, false) => format!("提前 {m} 分"),
+fn lead_label(m: u32, short: bool) -> String {
+    match (m, en(), short) {
+        (0, _, _) => t("准时", "On time").into(),
+        (m, true, false) => format!("{m} min early"),
+        (m, true, true) => format!("-{m} min"),
+        (m, false, false) => format!("提前 {m} 分"),
+        (m, false, true) => format!("提前{m}分"),
     }
 }
 
@@ -146,7 +148,6 @@ impl View {
         self.compact = compact;
         if compact {
             self.compact_ui(ui, full);
-            self.grips(ui, full);
             self.edge_overlay(ui, full);
             self.sync_shared();
             return self.window_title();
@@ -176,7 +177,6 @@ impl View {
             _ => self.sleep_ui(ui, body),
         }
         self.sync_shared();
-        self.grips(ui, ui.max_rect());
         self.edge_overlay(ui, ui.max_rect());
         self.window_title()
     }
@@ -320,7 +320,9 @@ impl View {
                 let radius = 112.0;
                 let frac = if total.is_zero() { 0.0 } else { left.as_secs_f32() / total.as_secs_f32() };
                 let tm = ui.input(|i| i.time) as f32;
-                let glow = if done { 0.5 + 0.5 * (tm * 3.2).sin() } else { 0.0 };
+                let age = done_age(&ctx, done);
+                let pulsing = age < PULSE_SECS;
+                let glow = if pulsing { 0.5 + 0.5 * (tm * 3.2).sin() } else if done { 0.5 } else { 0.0 };
                 let cycle = self.cycle();
                 let resting = matches!(cycle, Some(Cycle { phase: Phase::Rest, .. }));
                 let ring_pal = if resting { Pal { accent: pal.rest, ..pal } } else { pal };
@@ -381,8 +383,8 @@ impl View {
 
                 // smooth while you look at it, one frame a second otherwise
                 let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-                if running || done {
-                    let ms = if focused { 50 } else { 1000 - (left.subsec_millis() as u64).min(990) };
+                if running || pulsing {
+                    let ms = if focused || pulsing { 50 } else { left.subsec_millis() as u64 + 5 };
                     ctx.request_repaint_after(Duration::from_millis(ms));
                 }
             }
@@ -456,7 +458,7 @@ impl View {
             crate::glass::panel(ui.painter(), r, 24.0, pal.dark, 0.0);
         } else {
             ui.painter().rect_filled(r, 14, pal.solid_bg);
-            widgets::card(ui, &pal, r);
+            widgets::card(ui, &pal, "focus", r);
         }
         let p = ui.painter();
         p.text(Pos2::new(r.left() + 20.0, r.top() + 26.0), Align2::LEFT_CENTER, t("专注循环", "Focus cycle"), theme::medium(15.0), pal.text);
@@ -532,8 +534,17 @@ impl View {
             s.time = if anchor == 0 { bed } else { wake };
         }
 
+        // short window (just above the mini-clock threshold): first drop the night timeline,
+        // then tighten the wheels, so every control keeps its full size and stays in view
+        const NEED: f32 = 540.0;
+        let short = (NEED - body.height()).max(0.0);
+        let timeline = short <= 0.0;
+        let card_h = if timeline { 112.0 } else { 56.0 };
+        let short = (short - (112.0 - card_h)).max(0.0);
+        let item_h = (38.0 - short / 6.0).max(28.0);
+        let gap_y = (12.0 - short / 8.0).max(6.0);
+
         // time wheels
-        let item_h = 38.0;
         let wy = ar.bottom() + 18.0 + item_h * 2.5;
         let ww = 76.0;
         let gap = 18.0;
@@ -550,9 +561,9 @@ impl View {
         s.time = (hh * 60 + mm) as u32;
 
         // duration
-        let dy = wy + item_h * 2.5 + 12.0;
+        let dy = wy + item_h * 2.5 + gap_y;
         let drow = Rect::from_min_size(Pos2::new(body.left() + 20.0, dy), Vec2::new(body.width() - 40.0, 96.0));
-        widgets::card(ui, &pal, drow);
+        widgets::card(ui, &pal, "duration", drow);
         ui.painter().text(Pos2::new(drow.left() + 18.0, drow.center().y), Align2::LEFT_CENTER, t("睡多久", "Sleep for"), theme::regular(14.0), pal.text2);
         let mut dh = (s.dur / 60) as usize;
         let mut dm = ((s.dur % 60) / 5) as usize;
@@ -566,9 +577,9 @@ impl View {
         s.dur = (dh * 60 + dm * 5).max(5) as u32;
 
         // summary: how long until bed, and the night at a glance
-        let sy = drow.bottom() + 12.0;
-        let srect = Rect::from_min_size(Pos2::new(body.left() + 20.0, sy), Vec2::new(body.width() - 40.0, 112.0));
-        widgets::card(ui, &pal, srect);
+        let sy = drow.bottom() + gap_y;
+        let srect = Rect::from_min_size(Pos2::new(body.left() + 20.0, sy), Vec2::new(body.width() - 40.0, card_h));
+        widgets::card(ui, &pal, "summary", srect);
         let now = Local::now().naive_local();
         let until = (next_at(s.bed(), now) - now).num_seconds();
         let until_m = (until + 59) / 60;
@@ -594,6 +605,7 @@ impl View {
 
         // timeline
         let ly = srect.bottom() - 34.0;
+        if timeline {
         let lx0 = srect.left() + 18.0;
         let lx1 = srect.right() - 18.0;
         let bed_s = fmt_hm(s.bed());
@@ -610,10 +622,14 @@ impl View {
         p.text(Pos2::new((a.x + b.x) * 0.5, ly - 12.0), Align2::CENTER_CENTER, hm_text(s.dur as i64), theme::regular(12.0), pal.text3);
         p.text(Pos2::new(lx0, ly + 18.0), Align2::LEFT_CENTER, t("入睡", "bed"), theme::regular(11.0), pal.text3);
         p.text(Pos2::new(lx1, ly + 18.0), Align2::RIGHT_CENTER, t("起床", "wake"), theme::regular(11.0), pal.text3);
+        }
 
         // reminder
-        let ry = srect.bottom() + 30.0;
+        let ry = srect.bottom() + 15.0 + gap_y * 1.25;
         let row = Rect::from_min_size(Pos2::new(body.left() + 22.0, ry - 15.0), Vec2::new(body.width() - 44.0, 30.0));
+        // narrow window: shorter chip labels instead of chips running off the edge
+        let full_w = 42.0 + 8.0 + 6.0 * LEADS.len() as f32 + LEADS.iter().map(|m| widgets::chip_width(ui, &lead_label(*m, false))).sum::<f32>();
+        let short_labels = full_w > row.width();
         at(ui, row, |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             widgets::toggle(ui, &pal, &mut s.enabled);
@@ -622,7 +638,7 @@ impl View {
             ui.scope(|ui| {
                 ui.set_opacity(dim);
                 for m in LEADS {
-                    if widgets::chip(ui, &pal, &lead_label(m), s.lead == m && s.enabled).clicked() {
+                    if widgets::chip(ui, &pal, &lead_label(m, short_labels), s.lead == m && s.enabled).clicked() {
                         s.lead = m;
                         s.enabled = true;
                     }
@@ -634,6 +650,21 @@ impl View {
         // the "until bed" line counts down
         ui.ctx().request_repaint_after(Duration::from_secs(5));
     }
+}
+
+/// How long the finish pulse runs before the clock settles on a still "done" look.
+pub const PULSE_SECS: f64 = 10.0;
+
+/// Seconds since the countdown was first seen finished (infinite while it is not).
+pub fn done_age(ctx: &egui::Context, done: bool) -> f64 {
+    let id = egui::Id::new("done-since");
+    if !done {
+        ctx.data_mut(|d| d.remove::<f64>(id));
+        return f64::INFINITY;
+    }
+    let now = ctx.input(|i| i.time);
+    let t0 = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || now));
+    now - t0
 }
 
 fn at<R>(ui: &mut Ui, rect: Rect, f: impl FnOnce(&mut Ui) -> R) -> R {

@@ -2,18 +2,15 @@
 //! edge, not in the body:
 //!   * the centre stays clear (almost no fill, no milky gradient),
 //!   * a bezel band just inside the outline catches light (brighter, fading inward),
-//!   * a razor-thin specular rim: strong where the edge faces the light (top-left),
-//!     a softer catch on the opposite edge (bottom-right), nearly nothing on the sides,
-//!   * a hint of thickness (light hairline inside the lit edge, dark one inside the far edge),
-//!   * a faint caustic pooled on the far side, and pointer light / press bloom (`Touch`),
+//!   * a razor-thin, even rim,
+//!   * no painted-on highlights: the only light is the pointer's (`Touch`): it follows the
+//!     cursor across the body, catches the nearest rim and blooms from a press,
 //!   * a very soft, low shadow so it floats without looking heavy.
 //! Everything here is a few vertex-coloured triangle strips; the blur of the desktop
 //! comes from the OS backdrop (Acrylic), which costs this process nothing.
 
 use egui::{epaint::Mesh, Color32, Id, Painter, Pos2, Rect, Shape, Ui, Vec2};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
-
-const LIGHT: Vec2 = Vec2::new(-0.55, -0.83); // light from the upper left
 
 /// Points around a rounded rectangle with a fixed number of points per corner,
 /// so an inset copy lines up vertex-for-vertex.
@@ -282,13 +279,9 @@ pub fn spot(p: &Painter, pts: &[Pos2], center: Pos2, at: Pos2, radius: f32, col:
     }
 }
 
-/// How much light an edge facing `dir` (outward normal) catches: a strong key on the
-/// lit side, a dimmer catch on the far side, a faint line everywhere else.
-fn catch(dir: Vec2, key: f32, back: f32, base: f32) -> f32 {
-    let d = dir.dot(LIGHT);
-    let k = (d.max(0.0)).powf(2.0) * key;
-    let b = ((-d).max(0.0)).powf(3.0) * back;
-    (base + k + b).min(1.0)
+/// Resting light on an edge: even all the way round (no fixed light source).
+fn catch(_dir: Vec2, _key: f32, _back: f32, base: f32) -> f32 {
+    base
 }
 
 /// A point light (the pointer) near the edge: (position, amount, reach).
@@ -370,47 +363,6 @@ fn bezel(p: &Painter, outer: &[Pos2], inner: &[Pos2], center: Pos2, strength: f3
     p.add(Shape::mesh(m));
 }
 
-/// Two hairlines just inside the edge: light along the lit (upper-left) inner edge, dark
-/// along the far (lower-right) one. Together they read as a pane with real thickness.
-fn inner_lines(p: &Painter, pts: &[Pos2], center: Pos2, light_a: f32, dark_a: f32) {
-    let n = pts.len();
-    let mut m = Mesh::default();
-    for i in 0..n {
-        let a = pts[i];
-        let b = pts[(i + 1) % n];
-        let mid = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
-        let dir = (mid - center).normalized();
-        let d = dir.dot(LIGHT);
-        let col = if d > 0.05 {
-            Color32::from_white_alpha((light_a * d.powf(1.5)) as u8)
-        } else if d < -0.05 {
-            Color32::from_black_alpha((dark_a * (-d).powf(2.0)) as u8)
-        } else {
-            continue;
-        };
-        if col.a() < 2 {
-            continue;
-        }
-        let inset = -dir * 1.7;
-        let t = (b - a).normalized();
-        let nrm = Vec2::new(-t.y, t.x) * 0.55;
-        let base = m.vertices.len() as u32;
-        m.colored_vertex(a + inset + nrm, col);
-        m.colored_vertex(a + inset - nrm, col);
-        m.colored_vertex(b + inset + nrm, col);
-        m.colored_vertex(b + inset - nrm, col);
-        m.add_triangle(base, base + 1, base + 2);
-        m.add_triangle(base + 1, base + 3, base + 2);
-    }
-    p.add(Shape::mesh(m));
-}
-
-/// Light focused through the glass pools on the side away from the light (lower right).
-fn caustic(p: &Painter, pts: &[Pos2], center: Pos2, size: f32, alpha: f32) {
-    let at = center - LIGHT * (size * 0.5);
-    spot(p, pts, center, at, size * 0.55, Color32::from_white_alpha(alpha as u8));
-}
-
 /// Pointer light on the surface and the bloom of a press.
 fn sheen(p: &Painter, pts: &[Pos2], center: Pos2, size: f32, dark: bool, t: &Touch) {
     if !t.active() {
@@ -477,12 +429,10 @@ pub fn panel_t(p: &Painter, r: Rect, rad: f32, dark: bool, lift: f32, t: &Touch)
     };
     fill_vgrad(p, &outer, top, bot);
     let size = r.width().min(r.height());
-    caustic(p, &outer, r.center(), size, if dark { 9.0 } else { 26.0 });
     sheen(p, &outer, r.center(), size.max(r.width() * 0.5), dark, t);
     let l: Near = (t.hover > 0.0 || t.glow > 0.0).then(|| (t.light, t.hover * 0.8 + t.glow * 0.4, reach(size.max(80.0))));
     let boost = 1.0 + 0.25 * t.hover + 0.5 * t.glow;
     bezel(p, &outer, &inner, r.center(), if dark { 52.0 } else { 150.0 } * boost, None, l);
-    inner_lines(p, &outer, r.center(), if dark { 70.0 } else { 200.0 }, if dark { 70.0 } else { 30.0 });
     let (hi, lo) = if dark {
         (Color32::from_white_alpha(190), Color32::from_white_alpha(16))
     } else {
@@ -508,7 +458,6 @@ pub fn pill(p: &Painter, r: Rect, rad: f32, dark: bool, fill: (Color32, Color32)
     let l: Near = (t.hover > 0.0 || t.glow > 0.0).then(|| (t.light, t.hover * 0.9 + t.glow * 0.5, reach(size * 1.6)));
     let boost = 1.0 + 0.4 * t.hover + 0.8 * t.glow;
     bezel(p, &outer, &inner, c, if dark { 40.0 } else { 120.0 } * boost, tint, l);
-    inner_lines(p, &outer, c, if dark { 60.0 } else { 180.0 }, if dark { 60.0 } else { 22.0 });
     let (hi, lo) = if dark {
         (Color32::from_white_alpha(170), Color32::from_white_alpha(12))
     } else {
@@ -538,17 +487,10 @@ pub fn orb_t(p: &Painter, c: Pos2, rad: f32, dark: bool, tint: Option<Color32>, 
         None => (top, bot),
     };
     fill_vgrad(p, &outer, top, bot);
-    caustic(p, &outer, c, rad * 2.0, if dark { 22.0 } else { 60.0 });
     sheen(p, &outer, c, rad0 * 1.6, dark, t);
     let l: Near = (t.hover > 0.0 || t.glow > 0.0).then(|| (t.light, t.hover * 0.9 + t.glow * 0.6, reach(rad * 2.0)));
     let boost = 1.0 + 0.35 * h + 0.9 * t.glow;
     bezel(p, &outer, &inner, c, if dark { 66.0 } else { 160.0 } * boost, tint, l);
-    // a small sharp glint, like a window reflected in a droplet
-    let g = c + Vec2::new(-rad * 0.38, -rad * 0.46 * ry);
-    let glint = Rect::from_center_size(g, Vec2::new(rad * 0.42, rad * 0.16));
-    let ga = 1.0 + 0.3 * h + 0.4 * t.glow;
-    fill_vgrad(p, &rrect_points(glint, rad * 0.08), Color32::from_white_alpha(((if dark { 70.0 } else { 200.0 }) * ga).min(255.0) as u8), Color32::from_white_alpha(if dark { 10 } else { 60 }));
-    inner_lines(p, &outer, c, if dark { 80.0 } else { 200.0 }, if dark { 80.0 } else { 34.0 });
     let (hi, lo) = if dark {
         (Color32::from_white_alpha(215), Color32::from_white_alpha(20))
     } else {
@@ -557,11 +499,9 @@ pub fn orb_t(p: &Painter, c: Pos2, rad: f32, dark: bool, tint: Option<Color32>, 
     rim_lit(p, &outer, c, 1.1, hi, lo, l);
 }
 
-/// The thumb of a segmented switch: a drop of clear glass. Reads as liquid through a bright
-/// bezel, a long glint along the top and a caustic glow pooling at the bottom. `press`
-/// (0..1) lifts it toward the light: it turns clearer and more lens-like (thicker bright
-/// edge, brighter caustic). `t` adds the pointer light.
-
+/// The thumb of a segmented switch: a drop of clear glass. `press` (0..1) lifts it: it turns
+/// clearer and more lens-like (thicker edge, light pooling at the bottom). `t` adds the
+/// pointer light.
 pub fn drop_t(p: &Painter, r: Rect, dark: bool, press: f32, t: &Touch) {
     let rad = r.height().min(r.width()) * 0.5;
     shadow_rrect_l(p, r, rad, (if dark { 0.55 } else { 0.3 }) * (1.0 + press), 1.0 + 0.4 * press);
@@ -575,19 +515,12 @@ pub fn drop_t(p: &Painter, r: Rect, dark: bool, press: f32, t: &Touch) {
     sheen(p, &outer, r.center(), r.width() * 0.5, dark, t);
     let l: Near = (t.hover > 0.0).then(|| (t.light, t.hover * 0.7, reach(r.height() * 1.5)));
     bezel(p, &outer, &inner, r.center(), (if dark { 78.0 } else { 175.0 }) * (1.0 + 0.7 * press), None, l);
-    // caustic: light focused through the drop pools along its lower inside edge
+    // held: light focused through the drop pools along its lower inside edge
     let pool = Rect::from_min_max(Pos2::new(r.left() + rad * 0.7, r.bottom() - r.height() * 0.38), Pos2::new(r.right() - rad * 0.7, r.bottom() - 2.0));
-    if pool.width() > 2.0 {
-        let a = (if dark { 26.0 } else { 90.0 }) * (1.0 + 1.2 * press);
+    if pool.width() > 2.0 && press > 0.01 {
+        let a = (if dark { 48.0 } else { 160.0 }) * press;
         fill_vgrad(p, &rrect_points(pool, pool.height() * 0.5), Color32::TRANSPARENT, Color32::from_white_alpha(a.min(255.0) as u8));
     }
-    // a long glint near the top, like a window reflected on a curved surface
-    let g = Rect::from_min_max(Pos2::new(r.left() + rad * 0.55, r.top() + 2.2), Pos2::new(r.right() - rad * 0.9, r.top() + 2.2 + r.height() * 0.16));
-    if g.width() > 2.0 {
-        let a = (if dark { 90.0 } else { 230.0 }) * (1.0 + 0.5 * press);
-        fill_vgrad(p, &rrect_points(g, g.height() * 0.5), Color32::from_white_alpha(a.min(255.0) as u8), Color32::from_white_alpha(if dark { 8 } else { 40 }));
-    }
-    inner_lines(p, &outer, r.center(), if dark { 80.0 } else { 200.0 }, if dark { 70.0 } else { 30.0 });
     let (hi, lo) = if dark { (Color32::from_white_alpha(230), Color32::from_white_alpha(30)) } else { (Color32::WHITE, Color32::from_white_alpha(120)) };
     rim_lit(p, &outer, r.center(), 1.1 + 0.5 * press, hi, lo, l);
 }

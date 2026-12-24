@@ -1,6 +1,10 @@
 //! Thin Windows glue: Mica backdrop, accent colour, single instance, autostart.
 //! Every function has a harmless fallback on other platforms so the UI code stays clean.
 
+/// Hit-test codes shared with the app (WM_NCHITTEST values).
+pub const HT_NOWHERE: u32 = 0;
+pub const HT_CLIENT: u32 = 1;
+
 #[cfg(windows)]
 mod imp {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -78,6 +82,124 @@ mod imp {
         }
     }
 
+    // ------------------------------------------------------------ resize hit test
+    //
+    // One rule for every edge and corner of the main window, full or mini: the system asks
+    // WM_NCHITTEST before anything else sees the mouse, so a band along the border answers
+    // HTLEFT/HTTOPRIGHT/... ahead of whatever widget is drawn underneath, and Windows runs
+    // its own resize loop. Right-click on the band opens the menu instead.
+
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::Mutex;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    static OLD_PROC: AtomicIsize = AtomicIsize::new(0);
+    static WIDE_BAND: AtomicBool = AtomicBool::new(false);
+    #[allow(clippy::type_complexity)]
+    static ON_MENU: Mutex<Option<Box<dyn Fn(i32, i32) + Send>>> = Mutex::new(None);
+
+    /// Click-through mode widens the band (it is all that still catches the mouse).
+    pub fn set_wide_band(on: bool) {
+        WIDE_BAND.store(on, Ordering::Relaxed);
+    }
+
+    /// Hit-test code for a screen point: a resize code on the border band, HTCLIENT inside,
+    /// HTNOWHERE outside the window.
+    pub fn edge_hit(hwnd: isize, x: i32, y: i32) -> u32 {
+        let (l, t, r, b) = window_rect(hwnd);
+        if x < l || x >= r || y < t || y >= b {
+            return wm::HTNOWHERE;
+        }
+        let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd as HWND) }.max(96) as f32 / 96.0;
+        let wide = WIDE_BAND.load(Ordering::Relaxed);
+        let (edge, corner) = if wide { (crate::chrome::BAND, crate::chrome::BAND + 6.0) } else { (crate::chrome::EDGE, crate::chrome::CORNER) };
+        let (w, h) = (r - l, b - t);
+        // a tiny window keeps a usable middle
+        let e = ((edge * dpi).round() as i32).min(h / 4).min(w / 4).max(1);
+        let c = ((corner * dpi).round() as i32).min(w / 3).min(h / 3).max(e);
+        let (on_l, on_r, on_t, on_b) = (x < l + e, x >= r - e, y < t + e, y >= b - e);
+        let (near_l, near_r, near_t, near_b) = (x < l + c, x >= r - c, y < t + c, y >= b - c);
+        if (on_t && near_l) || (on_l && near_t) {
+            wm::HTTOPLEFT
+        } else if (on_t && near_r) || (on_r && near_t) {
+            wm::HTTOPRIGHT
+        } else if (on_b && near_l) || (on_l && near_b) {
+            wm::HTBOTTOMLEFT
+        } else if (on_b && near_r) || (on_r && near_b) {
+            wm::HTBOTTOMRIGHT
+        } else if on_l {
+            wm::HTLEFT
+        } else if on_r {
+            wm::HTRIGHT
+        } else if on_t {
+            wm::HTTOP
+        } else if on_b {
+            wm::HTBOTTOM
+        } else {
+            wm::HTCLIENT
+        }
+    }
+
+    fn is_border(ht: u32) -> bool {
+        (wm::HTLEFT..=wm::HTBOTTOMRIGHT).contains(&ht)
+    }
+
+    fn lp_xy(lp: LPARAM) -> (i32, i32) {
+        ((lp & 0xFFFF) as u16 as i16 as i32, ((lp >> 16) & 0xFFFF) as u16 as i16 as i32)
+    }
+
+    unsafe extern "system" fn hit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        let old: wm::WNDPROC = std::mem::transmute(OLD_PROC.load(Ordering::Relaxed));
+        match msg {
+            wm::WM_NCHITTEST => {
+                let (x, y) = lp_xy(lp);
+                let ht = edge_hit(hwnd as isize, x, y);
+                if is_border(ht) {
+                    return ht as LRESULT;
+                }
+            }
+            // right button on the band: our menu, never the system's
+            wm::WM_NCRBUTTONDOWN | wm::WM_NCRBUTTONDBLCLK if is_border(wp as u32) => return 0,
+            wm::WM_NCRBUTTONUP if is_border(wp as u32) => {
+                let (x, y) = lp_xy(lp);
+                if let Some(f) = ON_MENU.lock().ok().as_ref().and_then(|g| g.as_ref()) {
+                    f(x, y);
+                }
+                return 0;
+            }
+            // no maximize-to-full-height on a double-click of the band
+            wm::WM_NCLBUTTONDBLCLK if is_border(wp as u32) => return 0,
+            _ => {}
+        }
+        wm::CallWindowProcW(old, hwnd, msg, wp, lp)
+    }
+
+    /// Any mouse button held right now.
+    pub fn mouse_down() -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        unsafe { [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| GetAsyncKeyState(*k as i32) < 0) }
+    }
+
+    /// Bring a window to the front and give it focus (menus opened from the tray).
+    pub fn force_foreground(hwnd: isize) {
+        unsafe {
+            wm::SetForegroundWindow(hwnd as HWND);
+        }
+    }
+
+    /// Route the window's hit testing through `edge_hit`. `on_menu` gets the screen point of
+    /// a right-click on the band.
+    pub fn install_hit_test(hwnd: isize, on_menu: impl Fn(i32, i32) + Send + 'static) {
+        if hwnd == 0 || OLD_PROC.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        *ON_MENU.lock().unwrap() = Some(Box::new(on_menu));
+        unsafe {
+            let old = wm::SetWindowLongPtrW(hwnd as HWND, wm::GWLP_WNDPROC, hit_proc as *const () as usize as isize);
+            OLD_PROC.store(old, Ordering::Relaxed);
+        }
+    }
+
     /// True when the user's UI language is Chinese.
     pub fn system_zh() -> bool {
         let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
@@ -110,10 +232,23 @@ mod imp {
         }
     }
 
-    /// Hand idle pages back to the OS (used while hidden in the tray).
+    /// Hand idle memory back to the OS: coalesce free heap blocks, then drop the working set.
     pub fn trim_memory() {
         unsafe {
+            windows_sys::Win32::System::Memory::HeapCompact(windows_sys::Win32::System::Memory::GetProcessHeap(), 0);
             SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+
+    /// (private bytes, peak private bytes, working set) of this process.
+    #[allow(dead_code)]
+    pub fn memory_use() -> (usize, usize, usize) {
+        use windows_sys::Win32::System::ProcessStatus::*;
+        unsafe {
+            let mut c: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+            c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb);
+            (c.PrivateUsage, c.PeakPagefileUsage, c.WorkingSetSize)
         }
     }
 
@@ -129,19 +264,20 @@ mod imp {
     }
 
     /// Returns true when a translucent backdrop is active.
-    /// kind: 1 = none (we paint), 2 = Mica, 3 = Acrylic.
-    /// `shadow` only matters for kind 1: the system shadow comes with the extended frame,
-    /// so without it the window floats bare (backdrops need the frame and keep their shadow).
-    pub fn apply_backdrop(hwnd: isize, dark: bool, kind: i32, shadow: bool) -> bool {
+    /// kind: 1 = none (the mini clock: it paints its own background and its own light shadow,
+    /// so the system frame, shadow, border and corner clipping are all switched off),
+    /// 2 = Mica, 3 = Acrylic (these need the extended frame and keep the system shadow).
+    pub fn apply_backdrop(hwnd: isize, dark: bool, kind: i32) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
         if hwnd == 0 {
             return false;
         }
         let h = hwnd as HWND;
+        let bare = kind == 1;
         unsafe {
             let d: i32 = dark as i32;
             DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &d as *const _ as _, 4);
-            // Windows 11 22H2+: system backdrop "main window" (Mica)
-            let m = if kind == 1 && !shadow { 0 } else { -1 };
+            let m = if bare { 0 } else { -1 };
             let margins = windows_sys::Win32::UI::Controls::MARGINS {
                 cxLeftWidth: m,
                 cxRightWidth: m,
@@ -149,11 +285,14 @@ mod imp {
                 cyBottomHeight: m,
             };
             DwmExtendFrameIntoClientArea(h, &margins);
-            let round: i32 = DWMWCP_ROUND;
+            let round: i32 = if bare { DWMWCP_DONOTROUND } else { DWMWCP_ROUND };
             DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &round as *const _ as _, 4);
-            
+            let border: u32 = if bare { DWMWA_COLOR_NONE } else { DWMWA_COLOR_DEFAULT };
+            DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR as u32, &border as *const _ as _, 4);
             let hr = DwmSetWindowAttribute(h, DWMWA_SYSTEMBACKDROP_TYPE as u32, &kind as *const _ as _, 4);
-            hr >= 0 && build() >= 22621 && kind != 1
+            // DWM only re-evaluates the frame (and with it the shadow) on a frame change
+            SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            hr >= 0 && build() >= 22621 && !bare
         }
     }
 
@@ -245,6 +384,15 @@ mod imp {
         read_reg_sz(HKEY_CURRENT_USER, RUN, VALUE).is_some()
     }
 
+    /// The exe moved or was replaced at another path: point the Run entry at this copy.
+    pub fn refresh_autostart() {
+        if let (Some(cur), Ok(exe)) = (read_reg_sz(HKEY_CURRENT_USER, RUN, VALUE), std::env::current_exe()) {
+            if cur != format!("\"{}\" --tray", exe.display()) {
+                set_autostart(true);
+            }
+        }
+    }
+
     pub fn set_autostart(on: bool) {
         unsafe {
             let p = wide(RUN);
@@ -284,13 +432,26 @@ mod imp {
         (0, 0, 1920, 1080)
     }
     pub fn trim_memory() {}
+    pub fn set_wide_band(_on: bool) {}
+    pub fn edge_hit(_h: isize, _x: i32, _y: i32) -> u32 {
+        super::HT_CLIENT
+    }
+    pub fn force_foreground(_h: isize) {}
+    pub fn mouse_down() -> bool {
+        false
+    }
+    pub fn install_hit_test(_h: isize, _f: impl Fn(i32, i32) + Send + 'static) {}
+    #[allow(dead_code)]
+    pub fn memory_use() -> (usize, usize, usize) {
+        (0, 0, 0)
+    }
     pub fn data_dir() -> Option<std::path::PathBuf> {
         None
     }
     pub fn hwnd_of<T>(_w: &T) -> isize {
         0
     }
-    pub fn apply_backdrop(_h: isize, _dark: bool, _kind: i32, _shadow: bool) -> bool {
+    pub fn apply_backdrop(_h: isize, _dark: bool, _kind: i32) -> bool {
         false
     }
     pub fn accent() -> Option<[u8; 3]> {
@@ -308,6 +469,7 @@ mod imp {
         false
     }
     pub fn set_autostart(_on: bool) {}
+    pub fn refresh_autostart() {}
 }
 
 pub use imp::*;

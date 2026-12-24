@@ -221,6 +221,8 @@ mod host {
         w: i32,
         h: i32,
         scale: f32,
+        /// memory DC + DIB section kept across frames (recreated on size change)
+        dib: Option<(HDC, HBITMAP, *mut u32, i32, i32)>,
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -278,6 +280,7 @@ mod host {
                     w,
                     h,
                     scale,
+                    dib: None,
                 };
                 host.model.born = 0.0;
                 Some(host)
@@ -317,7 +320,7 @@ mod host {
             let events = INBOX.with(|b| std::mem::take(&mut b.borrow_mut().0));
             let lw = self.w as f32 / self.scale;
             let lh = self.h as f32 / self.scale;
-            let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(lw, lh))), time: Some(now), events, ..Default::default() };
+            let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(lw, lh))), time: Some(now), events, max_texture_side: Some(2048), ..Default::default() };
             if let Some(v) = raw.viewports.get_mut(&ViewportId::ROOT) {
                 v.native_pixels_per_point = Some(self.scale);
                 v.focused = Some(false);
@@ -328,7 +331,7 @@ mod host {
             let delay = out.viewport_output.get(&ViewportId::ROOT).map(|v| v.repaint_delay).unwrap_or(Duration::MAX);
             self.raster.set_textures(&out.textures_delta);
             let prims = self.ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-            self.raster.paint(self.w as usize, self.h as usize, out.pixels_per_point, &prims);
+            self.raster.paint(self.w as usize, self.h as usize, out.pixels_per_point, &prims, None);
             self.raster.free_textures(&out.textures_delta);
             // the faint outer fringe of the glow would still catch the mouse: drop it
             for px in self.raster.buf.iter_mut() {
@@ -343,45 +346,59 @@ mod host {
             res
         }
 
-        unsafe fn push(&self) {
+        unsafe fn push(&mut self) {
             let (w, h) = (self.raster.w as i32, self.raster.h as i32);
             if w == 0 || h == 0 {
                 return;
             }
             let screen = GetDC(std::ptr::null_mut());
-            let mem = CreateCompatibleDC(screen);
-            let mut bi: BITMAPINFO = std::mem::zeroed();
-            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bi.bmiHeader.biWidth = w;
-            bi.bmiHeader.biHeight = -h;
-            bi.bmiHeader.biPlanes = 1;
-            bi.bmiHeader.biBitCount = 32;
-            bi.bmiHeader.biCompression = BI_RGB as u32;
-            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-            if !bmp.is_null() && !bits.is_null() {
-                std::ptr::copy_nonoverlapping(self.raster.buf.as_ptr(), bits as *mut u32, (w * h) as usize);
-                let old = SelectObject(mem, bmp as _);
+            if !matches!(self.dib, Some((.., dw, dh)) if dw == w && dh == h) {
+                self.free_dib();
+                let mem = CreateCompatibleDC(screen);
+                let mut bi: BITMAPINFO = std::mem::zeroed();
+                bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bi.bmiHeader.biWidth = w;
+                bi.bmiHeader.biHeight = -h;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                bi.bmiHeader.biCompression = BI_RGB;
+                let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+                let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+                if bmp.is_null() || bits.is_null() {
+                    DeleteDC(mem);
+                    ReleaseDC(std::ptr::null_mut(), screen);
+                    return;
+                }
+                SelectObject(mem, bmp as _);
+                self.dib = Some((mem, bmp, bits as *mut u32, w, h));
+            }
+            if let Some((mem, _, bits, ..)) = self.dib {
+                std::ptr::copy_nonoverlapping(self.raster.buf.as_ptr(), bits, (w * h) as usize);
                 let pos = POINT { x: self.x, y: self.y };
                 let size = SIZE { cx: w, cy: h };
                 let src = POINT { x: 0, y: 0 };
                 let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
                 UpdateLayeredWindow(self.hwnd, screen, &pos, &size, mem, &src, 0, &blend, ULW_ALPHA);
-                SelectObject(mem, old);
-                DeleteObject(bmp as _);
                 if IsWindowVisible(self.hwnd) == 0 {
                     ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                     SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
             }
-            DeleteDC(mem);
             ReleaseDC(std::ptr::null_mut(), screen);
+        }
+
+        unsafe fn free_dib(&mut self) {
+            if let Some((mem, bmp, ..)) = self.dib.take() {
+                DeleteDC(mem);
+                DeleteObject(bmp as _);
+            }
         }
     }
 
     impl Drop for Host {
         fn drop(&mut self) {
             unsafe {
+                self.free_dib();
                 DestroyWindow(self.hwnd);
             }
             INBOX.with(|b| {

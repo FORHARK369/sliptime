@@ -2,24 +2,26 @@
 
 [中文](README.md) · **English**
 
-A lightweight Windows countdown timer, pomodoro / focus timer and sleep reminder, with a floating mini clock that stays always on top and can be click-through. A single native Rust exe: no GPU, a few MB of memory while it sits in the tray. Same family as desktop countdown widgets, pomodoro apps and floating clocks, just lighter and quieter.
+A lightweight Windows countdown timer, pomodoro / focus timer and sleep reminder, with a floating mini clock that stays always on top and can be click-through. A single native Rust exe: the default build needs no GPU and takes a few MB of memory while it sits in the tray. Same family as desktop countdown widgets, pomodoro apps and floating clocks, just lighter and quieter.
 
-[Download SlipTime.exe](../../releases/latest) · Windows 10/11 x64 · English / 中文
+[Download](../../releases/latest) · Windows 10/11 x64 · English / 中文
 
-**Glass**
-![Glass style](docs/preview-glass.png)
+Two builds: **SlipTime.exe** (CPU-drawn, smallest memory) and **SlipTime-GPU.exe** (GPU-drawn, smoother animation, more memory).
 
 **Fluent**
 ![Fluent style](docs/preview-standard.png)
+
+**Glass**
+![Glass style](docs/preview-glass.png)
 
 ## What it does
 
 - **Countdown**: wheel picker or just type; presets 1 / 25 / 45 min and 2 h; ends with three soft chimes and a small toast that never steals focus
 - **Focus cycles**: focus N min → break M min → repeat, any number of rounds (or endless), switching on its own
 - **Sleep reminder**: set bedtime (or wake-up time) and how long to sleep; see how long until bed, or how much sleep is still possible once it's late; remind on time or 10 / 30 min early
-- **Mini clock**: always on top, opacity down to 5% (digits get a faint outline so they stay legible), click-through; when a countdown ends, two little glass droplets (again / focus) bud off the clock's edge (flipping sides near the screen edge) and shrink back after 10 s; with no window shown they appear by the bottom-right corner
-- **Looks**: Fluent (Mica) or Glass (liquid glass: a light spot follows the pointer, controls give and spring back when pressed); dark text, light text or follow the system, for use over any background; the full window has its own opacity
-- **Light**: CPU-drawn UI with GDI output, no GPU and no audio library; gives memory back when hidden in the tray
+- **Mini clock**: always on top, opacity down to 5% (the digits get a faint embossed edge so they stay legible); a very light shadow of its own, which can be switched off in Settings, click-through; when a countdown ends, two little glass droplets (again / focus) bud off the clock's edge (flipping sides near the screen edge) and shrink back after 10 s; with no window shown they appear by the bottom-right corner
+- **Looks**: Fluent (Mica, default) or Glass (liquid glass with no painted-on highlights: the only light follows the pointer, controls give and spring back when pressed); dark text, light text or follow the system, for use over any background; the full window has its own opacity
+- **Light**: CPU-drawn UI with GDI output that redraws only what changed and sits at zero CPU when idle; no audio library; gives memory back when hidden in the tray
 
 ## Hidden tricks
 
@@ -29,6 +31,7 @@ A lightweight Windows countdown timer, pomodoro / focus timer and sleep reminder
 | Flick the wheel fast | Bigger strides; click a number above/below to jump to it |
 | Scroll over the mini clock | Opacity |
 | Click / double-click the mini clock | Pause–resume / full window |
+| Window edges and corners | Drag to resize; shrink the full window far enough and it becomes the mini clock |
 | Click-through on: the faint band at the edge | Left-drag = resize, right-click = menu |
 | Click-through on: hover the clock | It fades away to show what's underneath |
 | Empty space in the full window | Drag to move |

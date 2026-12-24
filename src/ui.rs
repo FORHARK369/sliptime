@@ -1,0 +1,645 @@
+//! Everything that is drawn. Pure egui, no window/OS code, so it can also be rendered headless.
+
+use crate::i18n::{self, en, t};
+use crate::theme::{self, Pal};
+use crate::timer::{self, fmt_dur, fmt_hm, next_at, Anchor, Countdown, Cycle, CycleCfg, Phase, SleepCfg};
+use crate::widgets::{self, Icon, Wheel};
+use chrono::{Duration as CDur, Local};
+use egui::{Align, Align2, Color32, Key, Layout, Pos2, Rect, Ui, UiBuilder, Vec2};
+use std::time::{Duration, Instant};
+
+const PRESETS: [u32; 4] = [1, 25, 45, 120];
+const COMBOS: [(u32, u32, &str); 4] = [(25, 5, "25 + 5"), (45, 10, "45 + 10"), (50, 10, "50 + 10"), (90, 20, "90 + 20")];
+const LEADS: [u32; 3] = [0, 10, 30];
+
+fn lead_label(m: u32) -> String {
+    match (m, en()) {
+        (0, _) => t("准时", "On time").into(),
+        (m, true) => format!("{m} min early"),
+        (m, false) => format!("提前 {m} 分"),
+    }
+}
+
+fn preset_label(m: u32) -> String {
+    if m >= 60 && m % 60 == 0 {
+        format!("{} {}", m / 60, t("小时", "h"))
+    } else {
+        format!("{} {}", m, t("分", "min"))
+    }
+}
+
+pub struct View {
+    pub h: timer::Handle,
+    pub tab: usize,
+    pub cd: [usize; 3],
+    pub sleep: SleepCfg,
+    pub pal: Pal,
+    pub accent: [u8; 3],
+    pub translucent: bool,
+    /// 0 = standard (Mica), 1 = glass (Acrylic + liquid glass controls)
+    pub style: usize,
+    pub pinned: bool,
+    /// size to return to from the mini view
+    pub full_size: Vec2,
+    pub cycle_cfg: CycleCfg,
+    pub focus_open: bool,
+    /// mini view: own opacity (0.05..1), mouse passthrough, context-menu request
+    pub opacity: f32,
+    /// full window opacity (0.4..1), applied to the whole window by the shell
+    pub big_opacity: f32,
+    /// 0 = follow system, 1 = dark text (light surface), 2 = light text (dark surface)
+    pub text_theme: usize,
+    /// 0 = follow system, 1 = 中文, 2 = English
+    pub lang: usize,
+    /// system shadow under the mini clock
+    pub shadow: bool,
+    /// when a countdown/phase ends, let clicks land on the window for a while even in click-through
+    pub unpass_done: bool,
+    /// click-through is suspended until this moment (set by the shell)
+    pub pass_paused: bool,
+    /// set when the window grows back from the mini clock: the shell keeps it on screen
+    pub expanding: bool,
+    pub opacity_shown: f64,
+    pub passthrough: bool,
+    pub context_menu: bool,
+    /// set by draw(): whether the compact layout was used this frame
+    pub compact: bool,
+    /// click-through: cursor on the catch band / over the body
+    pub edge_hot: bool,
+    pub ghost: bool,
+    /// digits typed on the idle countdown (minutes), and when
+    pub typed: String,
+    pub typed_at: f64,
+}
+
+impl View {
+    pub fn countdown(&self) -> Countdown {
+        self.h.0.lock().unwrap().countdown
+    }
+
+    pub fn set_countdown(&self, c: Countdown) {
+        let (lock, cv) = &*self.h;
+        lock.lock().unwrap().countdown = c;
+        cv.notify_all();
+    }
+
+    pub fn cycle(&self) -> Option<Cycle> {
+        self.h.0.lock().unwrap().cycle
+    }
+
+    /// Start (or clear) a focus cycle together with its first countdown.
+    pub fn start(&self, c: Countdown, cycle: Option<Cycle>) {
+        let (lock, cv) = &*self.h;
+        let mut g = lock.lock().unwrap();
+        g.countdown = c;
+        g.cycle = cycle;
+        cv.notify_all();
+    }
+
+    pub fn start_cycle(&self) {
+        let cfg = self.cycle_cfg;
+        let total = Duration::from_secs(cfg.focus as u64 * 60);
+        self.start(
+            Countdown::Running { end: Instant::now() + total, total },
+            Some(Cycle { cfg, round: 1, phase: Phase::Focus }),
+        );
+    }
+
+    pub fn cd_total(&self) -> Duration {
+        Duration::from_secs((self.cd[0] * 3600 + self.cd[1] * 60 + self.cd[2]) as u64)
+    }
+
+    pub fn sync_shared(&mut self) {
+        let (lock, cv) = &*self.h;
+        let mut g = lock.lock().unwrap();
+        let dark = self.pal.dark;
+        if g.sleep != self.sleep || g.dark != dark || g.accent != self.accent {
+            g.sleep = self.sleep;
+            g.dark = dark;
+            g.accent = self.accent;
+            cv.notify_all();
+        }
+    }
+
+    /// Draws the whole window. Returns the window title it wants.
+    pub fn draw(&mut self, ui: &mut Ui) -> String {
+        let pal = self.pal;
+        let full = ui.max_rect();
+        let compact = full.height() < 560.0 || full.width() < 330.0;
+        if ui.input(|i| i.pointer.secondary_clicked()) {
+            self.context_menu = true;
+        }
+        if !self.translucent && !compact {
+            ui.painter().rect_filled(full, 0.0, pal.solid_bg);
+        }
+        if pal.glass && !compact {
+            // a whisper of depth over the blurred desktop: light from above, dusk below
+            let pts = [full.left_top(), full.right_top(), full.right_bottom(), full.left_bottom()];
+            let (t, b) = if pal.dark {
+                (Color32::from_white_alpha(10), Color32::from_black_alpha(46))
+            } else {
+                (Color32::from_white_alpha(70), Color32::from_white_alpha(20))
+            };
+            crate::glass::fill_vgrad(ui.painter(), &pts, t, b);
+        }
+
+        self.compact = compact;
+        if compact {
+            self.compact_ui(ui, full);
+            self.grips(ui, full);
+            self.edge_overlay(ui, full);
+            self.sync_shared();
+            return self.window_title();
+        }
+        self.full_size = full.size();
+        // empty space drags the window, like a title bar (controls drawn later sit on top)
+        let bg = ui.interact(full, egui::Id::new("bg-drag"), egui::Sense::click_and_drag());
+        if bg.drag_started_by(egui::PointerButton::Primary) && ui.input(|i| i.pointer.primary_down()) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        let tb = Rect::from_min_size(full.min, Vec2::new(full.width(), crate::chrome::TITLE_H));
+        self.title_bar(ui, tb);
+        let full = Rect::from_min_max(Pos2::new(full.left(), tb.bottom()), full.max);
+
+        // tabs
+        let seg_w = 200.0;
+        let seg = Rect::from_center_size(Pos2::new(full.center().x, full.top() + 18.0), Vec2::new(seg_w, 34.0));
+        at(ui, seg, |ui| widgets::segmented(ui, &pal, "tabs", &[t("倒计时", "Timer"), t("睡眠", "Sleep")], &mut self.tab, seg_w, 34.0));
+        let body = Rect::from_min_max(Pos2::new(full.left(), seg.bottom() + 8.0), full.max);
+
+        if ui.input(|i| i.key_pressed(Key::Tab) && i.modifiers.ctrl) {
+            self.tab = 1 - self.tab;
+        }
+
+        match self.tab {
+            0 => self.countdown_ui(ui, body),
+            _ => self.sleep_ui(ui, body),
+        }
+        self.sync_shared();
+        self.grips(ui, ui.max_rect());
+        self.edge_overlay(ui, ui.max_rect());
+        self.window_title()
+    }
+
+    /// Click-through mode: the band that still catches the mouse firms up a little under the cursor,
+    /// just enough to read as "something you can grab".
+    fn edge_overlay(&self, ui: &mut Ui, r: Rect) {
+        let k = ui.ctx().animate_bool_with_time(egui::Id::new("edge-hot"), self.passthrough && self.edge_hot, 0.15);
+        if k <= 0.0 {
+            return;
+        }
+        let p = ui.painter();
+        let w = crate::chrome::BAND;
+        let tint = if self.pal.dark { Color32::from_white_alpha((16.0 * k) as u8) } else { Color32::from_black_alpha((12.0 * k) as u8) };
+        p.rect_stroke(r.shrink(w * 0.5), 8, egui::Stroke::new(w, tint), egui::StrokeKind::Middle);
+        let line = if self.pal.dark { Color32::from_white_alpha((40.0 * k) as u8) } else { Color32::from_black_alpha((34.0 * k) as u8) };
+        p.rect_stroke(r.shrink(0.5), 8, egui::Stroke::new(1.0, line), egui::StrokeKind::Inside);
+    }
+
+    /// Typing digits on the idle countdown sets minutes directly (90 -> 1:30:00).
+    fn typed_minutes(&mut self, ui: &Ui) {
+        let now = ui.input(|i| i.time);
+        let mut changed = false;
+        ui.input(|i| {
+            for e in &i.events {
+                match e {
+                    egui::Event::Text(t) => {
+                        for ch in t.chars().filter(|c| c.is_ascii_digit()) {
+                            if now - self.typed_at > 2.0 {
+                                self.typed.clear();
+                            }
+                            if self.typed.len() < 4 {
+                                self.typed.push(ch);
+                            }
+                            self.typed_at = now;
+                            changed = true;
+                        }
+                    }
+                    egui::Event::Key { key: Key::Backspace, pressed: true, .. } if now - self.typed_at < 2.0 && !self.typed.is_empty() => {
+                        self.typed.pop();
+                        self.typed_at = now;
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        if changed {
+            let m = self.typed.parse::<usize>().unwrap_or(0).min(23 * 60 + 59);
+            self.cd = [m / 60, m % 60, 0];
+        }
+    }
+
+    /// The taskbar title mirrors a running countdown.
+    fn window_title(&self) -> String {
+        match self.countdown() {
+            Countdown::Running { end, .. } => {
+                format!("{} · SlipTime", fmt_dur(end.saturating_duration_since(Instant::now()) + Duration::from_millis(999)))
+            }
+            _ => "SlipTime".to_string(),
+        }
+    }
+
+    fn countdown_ui(&mut self, ui: &mut Ui, body: Rect) {
+        let pal = self.pal;
+        let ctx = ui.ctx().clone();
+        let cd = self.countdown();
+        let cx = body.center().x;
+        let space = ui.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Enter));
+        let esc = ui.input(|i| i.key_pressed(Key::Escape));
+
+        // the main button sits at the same spot in every state, so the hand never hunts for it
+        let button_y = body.center().y + 150.0;
+        match cd {
+            Countdown::Idle if self.focus_open => {
+                self.focus_sheet(ui, body);
+            }
+            Countdown::Idle => {
+                self.typed_minutes(ui);
+                // wheels
+                let item_h = 38.0;
+                let wy = button_y - 64.0 - 42.0 - 26.0 - item_h * 2.5;
+                let ww = 76.0;
+                let gap = 10.0;
+                let total_w = ww * 3.0 + gap * 2.0;
+                let x0 = cx - total_w * 0.5;
+                widgets::wheel_band(ui, &pal, wy, x0 - 6.0, x0 + total_w + 6.0, item_h);
+                let units = [t("时", "h"), t("分", "m"), t("秒", "s")];
+                let ns = [24usize, 60, 60];
+                for i in 0..3 {
+                    let r = Rect::from_min_size(Pos2::new(x0 + i as f32 * (ww + gap), wy - item_h * 2.5), Vec2::new(ww, item_h * 5.0));
+                    let mut v = self.cd[i];
+                    at(ui, r, |ui| Wheel::new(("cd", i), ns[i]).unit(units[i]).show(ui, &pal, &mut v));
+                    self.cd[i] = v;
+                }
+
+                // presets
+                let chips_y = wy + item_h * 2.5 + 26.0;
+                let row = Rect::from_center_size(Pos2::new(cx, chips_y), Vec2::new(body.width() - 24.0, 30.0));
+                at(ui, row, |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let total_w: f32 = 6.0 * (PRESETS.len() - 1) as f32 + PRESETS.iter().map(|m| widgets::chip_width(ui, &preset_label(*m))).sum::<f32>();
+                    ui.add_space(((ui.available_width() - total_w) * 0.5).max(0.0));
+                    for m in PRESETS {
+                        let sel = self.cd == [(m / 60) as usize, (m % 60) as usize, 0];
+                        if widgets::chip(ui, &pal, &preset_label(m), sel).clicked() {
+                            self.cd = [(m / 60) as usize, (m % 60) as usize, 0];
+                        }
+                    }
+                });
+
+                // focus cycle row
+                let fy = chips_y + 42.0;
+                self.focus_row(ui, Rect::from_center_size(Pos2::new(cx, fy), Vec2::new(250.0, 34.0)));
+
+                // start
+                let total = self.cd_total();
+                let by = fy + 64.0;
+                let br = Rect::from_center_size(Pos2::new(cx, by), Vec2::splat(68.0));
+                let start = at(ui, br, |ui| widgets::round_button(ui, &pal, "start", Icon::Play, 68.0, true, !total.is_zero()));
+                if (start.clicked() || (space && !self.focus_open)) && !total.is_zero() {
+                    self.start(Countdown::Running { end: Instant::now() + total, total }, None);
+                }
+                if !total.is_zero() {
+                    let end = Local::now() + CDur::seconds(total.as_secs() as i64);
+                    let s = i18n::ends(&end.format("%H:%M").to_string());
+                    ui.painter().text(Pos2::new(cx, by + 52.0), Align2::CENTER_CENTER, s, theme::regular(12.5), pal.text3);
+                    // keep the preview clock honest
+                    ctx.request_repaint_after(Duration::from_secs(1));
+                }
+            }
+            Countdown::Running { .. } | Countdown::Paused { .. } | Countdown::Done { .. } => {
+                let now = Instant::now();
+                let (left, total, running, done) = match cd {
+                    Countdown::Running { end, total } => (end.saturating_duration_since(now), total, true, false),
+                    Countdown::Paused { left, total } => (left, total, false, false),
+                    Countdown::Done { total } => (Duration::ZERO, total, false, true),
+                    Countdown::Idle => unreachable!(),
+                };
+                let center = Pos2::new(cx, button_y - 182.0);
+                let radius = 112.0;
+                let frac = if total.is_zero() { 0.0 } else { left.as_secs_f32() / total.as_secs_f32() };
+                let tm = ui.input(|i| i.time) as f32;
+                let glow = if done { 0.5 + 0.5 * (tm * 3.2).sin() } else { 0.0 };
+                let cycle = self.cycle();
+                let resting = matches!(cycle, Some(Cycle { phase: Phase::Rest, .. }));
+                let ring_pal = if resting { Pal { accent: pal.rest, ..pal } } else { pal };
+                widgets::ring(ui, &ring_pal, center, radius, if done { 1.0 } else { frac }, 7.0, glow);
+                if let Some(c) = cycle {
+                    let col = if resting { pal.rest } else { pal.text2 };
+                    ui.painter().text(center + Vec2::new(0.0, -46.0), Align2::CENTER_CENTER, c.label(), theme::regular(13.0), col);
+                }
+
+                let shown = if done { Duration::ZERO } else { left + Duration::from_millis(999) };
+                let text = fmt_dur(shown);
+                let size = if text.len() > 5 { 44.0 } else { 54.0 };
+                let col = if done { pal.accent } else if running { pal.text } else { pal.text2 };
+                widgets::digits(ui, center + Vec2::new(0.0, -4.0), &text, theme::light(size), col);
+                let sub = match cd {
+                    Countdown::Running { .. } => {
+                        let end = Local::now() + CDur::milliseconds(left.as_millis() as i64);
+                        i18n::ends(&end.format("%H:%M").to_string())
+                    }
+                    Countdown::Paused { .. } => t("已暂停", "Paused").into(),
+                    _ => t("时间到", "Time's up").into(),
+                };
+                ui.painter().text(center + Vec2::new(0.0, 40.0), Align2::CENTER_CENTER, sub, theme::regular(13.0), pal.text3);
+
+                // controls
+                let by = center.y + radius + 70.0;
+                let main = Rect::from_center_size(Pos2::new(cx, by), Vec2::splat(68.0));
+                let left_b = Rect::from_center_size(Pos2::new(cx - 92.0, by), Vec2::splat(48.0));
+                let right_b = Rect::from_center_size(Pos2::new(cx + 92.0, by), Vec2::new(64.0, 30.0));
+
+                let reset = at(ui, left_b, |ui| widgets::round_button(ui, &pal, "reset", Icon::Reset, 48.0, false, true));
+                if reset.clicked() || esc {
+                    self.start(Countdown::Idle, None);
+                }
+                let icon = if running { Icon::Pause } else { Icon::Play };
+                let main_r = at(ui, main, |ui| widgets::round_button(ui, &pal, "main", icon, 68.0, true, true));
+                if main_r.clicked() || space {
+                    let next = match cd {
+                        Countdown::Running { end, total } => Countdown::Paused { left: end.saturating_duration_since(now), total },
+                        Countdown::Paused { left, total } => Countdown::Running { end: now + left, total },
+                        Countdown::Done { total } => Countdown::Running { end: now + total, total },
+                        Countdown::Idle => Countdown::Idle,
+                    };
+                    self.set_countdown(next);
+                }
+                if !done {
+                    let plus = at(ui, right_b, |ui| widgets::chip(ui, &pal, t("+1 分", "+1 min"), false));
+                    if plus.clicked() {
+                        let m = Duration::from_secs(60);
+                        let next = match self.countdown() {
+                            Countdown::Running { end, total } => Countdown::Running { end: end + m, total: total + m },
+                            Countdown::Paused { left, total } => Countdown::Paused { left: left + m, total: total + m },
+                            c => c,
+                        };
+                        self.set_countdown(next);
+                    }
+                }
+
+                // smooth while you look at it, one frame a second otherwise
+                let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+                if running || done {
+                    let ms = if focused { 50 } else { 1000 - (left.subsec_millis() as u64).min(990) };
+                    ctx.request_repaint_after(Duration::from_millis(ms));
+                }
+            }
+        }
+    }
+
+    fn focus_row(&mut self, ui: &mut Ui, r: Rect) {
+        let pal = self.pal;
+        let c = self.cycle_cfg;
+        let resp = ui.interact(r, egui::Id::new("focus-row"), egui::Sense::click());
+        let touch = crate::glass::touch(ui, resp.id, resp.hovered(), resp.is_pointer_button_down_on());
+        let h = touch.hover;
+        let p = ui.painter();
+        // the row gives a little under the finger, like a key
+        let (sx, sy) = touch.squish();
+        let sq = |k: f32| Rect::from_center_size(r.center(), Vec2::new(r.width() * (1.0 - (1.0 - sx) * k), r.height() * (1.0 - (1.0 - sy) * k)));
+        let rr = sq(0.35);
+        if pal.glass {
+            if h > 0.0 {
+                p.rect_filled(rr.shrink(1.0), egui::CornerRadius::same(16), pal.hover.gamma_multiply(h * 0.7));
+            }
+            crate::glass::panel_t(p, rr, rr.height() * 0.5, pal.dark, 0.0, &touch);
+        } else {
+            p.rect_filled(rr, egui::CornerRadius::same(17), widgets::lerp_color(pal.card, pal.hover, h));
+            p.rect_stroke(rr, egui::CornerRadius::same(17), egui::Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
+        }
+        // two-tone mark: focus / rest
+        let m = Pos2::new(r.left() + 20.0, r.center().y);
+        p.circle_filled(m + Vec2::new(-3.0, 0.0), 4.0, pal.accent);
+        p.circle_filled(m + Vec2::new(5.0, 0.0), 3.0, pal.rest);
+        let rounds = if c.rounds == 0 { "∞".to_string() } else { format!("{}", c.rounds) };
+        let text = if en() {
+            format!("Focus {} · break {} · ×{}", c.focus, c.rest, rounds)
+        } else {
+            format!("专注 {} · 休息 {} · {} 轮", c.focus, c.rest, rounds)
+        };
+        p.text(Pos2::new(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, text, theme::regular(12.5), widgets::lerp_color(pal.text2, pal.text, h));
+        // chevron
+        let cx = r.right() - 46.0;
+        let s = egui::Stroke::new(1.3, pal.text3);
+        p.line_segment([Pos2::new(cx - 2.0, r.center().y - 4.0), Pos2::new(cx + 2.0, r.center().y)], s);
+        p.line_segment([Pos2::new(cx + 2.0, r.center().y), Pos2::new(cx - 2.0, r.center().y + 4.0)], s);
+        if resp.clicked() {
+            self.focus_open = true;
+        }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        // quick start
+        let pr = Rect::from_center_size(Pos2::new(r.right() - 19.0, r.center().y), Vec2::splat(28.0));
+        let go = at(ui, pr, |ui| widgets::round_button(ui, &pal, "focus-go", Icon::Play, 28.0, true, true));
+        if go.clicked() {
+            self.start_cycle();
+        }
+    }
+
+    fn focus_sheet(&mut self, ui: &mut Ui, body: Rect) {
+        let pal = self.pal;
+        let full = ui.max_rect();
+        // dim + swallow clicks behind the sheet
+        let veil = ui.interact(full, egui::Id::new("focus-veil"), egui::Sense::click());
+        
+        let r = Rect::from_center_size(Pos2::new(body.center().x, body.center().y + 10.0), Vec2::new(body.width() - 36.0, 318.0));
+        if veil.clicked() && !ui.rect_contains_pointer(r) {
+            self.focus_open = false;
+        }
+        if pal.glass {
+            crate::glass::panel(ui.painter(), r, 24.0, pal.dark, 1.2);
+            // the sheet needs to stay readable over anything: a touch of backing
+            ui.painter().rect_filled(r.shrink(1.0), 23, if pal.dark { Color32::from_black_alpha(60) } else { Color32::from_white_alpha(90) });
+            crate::glass::panel(ui.painter(), r, 24.0, pal.dark, 0.0);
+        } else {
+            ui.painter().rect_filled(r, 14, pal.solid_bg);
+            widgets::card(ui, &pal, r);
+        }
+        let p = ui.painter();
+        p.text(Pos2::new(r.left() + 20.0, r.top() + 26.0), Align2::LEFT_CENTER, t("专注循环", "Focus cycle"), theme::medium(15.0), pal.text);
+        let done = at(ui, Rect::from_center_size(Pos2::new(r.right() - 38.0, r.top() + 26.0), Vec2::new(52.0, 28.0)), |ui| widgets::chip(ui, &pal, t("完成", "Done"), false));
+        if done.clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.focus_open = false;
+        }
+
+        // three wheels: focus minutes, rest minutes, rounds
+        let c = &mut self.cycle_cfg;
+        let wy = r.top() + 108.0;
+        let cw = 70.0;
+        let gap = 18.0;
+        let x0 = r.center().x - (cw * 3.0 + gap * 2.0) * 0.5;
+        widgets::wheel_band(ui, &pal, wy, x0 - 4.0, x0 + cw * 3.0 + gap * 2.0 + 4.0, 32.0);
+        let mut f = ((c.focus.clamp(5, 180) - 5) / 5) as usize;
+        let mut rs = (c.rest.clamp(1, 30) - 1) as usize;
+        let mut rd = c.rounds.min(12) as usize;
+        let col = |i: usize| Rect::from_min_size(Pos2::new(x0 + i as f32 * (cw + gap), wy - 48.0), Vec2::new(cw, 96.0));
+        at(ui, col(0), |ui| Wheel::new("cy-focus", 36).compact().base(5).step(5).show(ui, &pal, &mut f));
+        at(ui, col(1), |ui| Wheel::new("cy-rest", 30).compact().base(1).show(ui, &pal, &mut rs));
+        at(ui, col(2), |ui| {
+            Wheel::new("cy-rounds", 13)
+                .compact()
+                .fmt(|i| if i == 0 { "∞".to_string() } else { format!("{i}") })
+                .show(ui, &pal, &mut rd)
+        });
+        c.focus = 5 + f as u32 * 5;
+        c.rest = 1 + rs as u32;
+        c.rounds = rd as u32;
+        let p = ui.painter();
+        for (i, l) in [t("专注 分", "focus min"), t("休息 分", "break min"), t("轮", "rounds")].iter().enumerate() {
+            p.text(Pos2::new(col(i).center().x, wy + 58.0), Align2::CENTER_CENTER, *l, theme::regular(11.5), pal.text3);
+        }
+
+        // common rhythms
+        let row = Rect::from_center_size(Pos2::new(r.center().x, wy + 98.0), Vec2::new(r.width() - 24.0, 30.0));
+        let cfg = *c;
+        at(ui, row, |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let total_w: f32 = 6.0 * 3.0 + COMBOS.iter().map(|(_, _, l)| widgets::chip_width(ui, l)).sum::<f32>();
+            ui.add_space(((ui.available_width() - total_w) * 0.5).max(0.0));
+            for (fo, re, label) in COMBOS {
+                if widgets::chip(ui, &pal, label, cfg.focus == fo && cfg.rest == re).clicked() {
+                    self.cycle_cfg.focus = fo;
+                    self.cycle_cfg.rest = re;
+                }
+            }
+        });
+
+        // start
+        let br = Rect::from_center_size(Pos2::new(r.center().x, r.bottom() - 44.0), Vec2::splat(56.0));
+        let go = at(ui, br, |ui| widgets::round_button(ui, &pal, "cycle-go", Icon::Play, 56.0, true, true));
+        if go.clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+            self.focus_open = false;
+            self.start_cycle();
+        }
+    }
+
+    fn sleep_ui(&mut self, ui: &mut Ui, body: Rect) {
+        let pal = self.pal;
+        let cx = body.center().x;
+        let mut s = self.sleep;
+
+        // which end is fixed
+        let mut anchor = if s.anchor == Anchor::Bed { 0 } else { 1 };
+        let ar = Rect::from_center_size(Pos2::new(cx, body.top() + 22.0), Vec2::new(180.0, 30.0));
+        let switched = at(ui, ar, |ui| widgets::segmented(ui, &pal, "anchor", &[t("几点睡", "Bedtime"), t("几点起", "Wake-up")], &mut anchor, 180.0, 30.0));
+        if switched {
+            // keep the same night: switch the fixed end to the other side
+            let (bed, wake) = (s.bed(), s.wake());
+            s.anchor = if anchor == 0 { Anchor::Bed } else { Anchor::Wake };
+            s.time = if anchor == 0 { bed } else { wake };
+        }
+
+        // time wheels
+        let item_h = 38.0;
+        let wy = ar.bottom() + 18.0 + item_h * 2.5;
+        let ww = 76.0;
+        let gap = 18.0;
+        let x0 = cx - (ww * 2.0 + gap) * 0.5;
+        widgets::wheel_band(ui, &pal, wy, x0 - 6.0, x0 + ww * 2.0 + gap + 6.0, item_h);
+        ui.painter().text(Pos2::new(cx, wy - 2.0), Align2::CENTER_CENTER, ":", theme::medium(24.0), pal.text2);
+        let key = if s.anchor == Anchor::Bed { "bed" } else { "wake" };
+        let mut hh = (s.time / 60) as usize;
+        let mut mm = (s.time % 60) as usize;
+        let rh = Rect::from_min_size(Pos2::new(x0, wy - item_h * 2.5), Vec2::new(ww, item_h * 5.0));
+        let rm = Rect::from_min_size(Pos2::new(x0 + ww + gap, wy - item_h * 2.5), Vec2::new(ww, item_h * 5.0));
+        at(ui, rh, |ui| Wheel::new((key, "h"), 24).show(ui, &pal, &mut hh));
+        at(ui, rm, |ui| Wheel::new((key, "m"), 60).show(ui, &pal, &mut mm));
+        s.time = (hh * 60 + mm) as u32;
+
+        // duration
+        let dy = wy + item_h * 2.5 + 12.0;
+        let drow = Rect::from_min_size(Pos2::new(body.left() + 20.0, dy), Vec2::new(body.width() - 40.0, 96.0));
+        widgets::card(ui, &pal, drow);
+        ui.painter().text(Pos2::new(drow.left() + 18.0, drow.center().y), Align2::LEFT_CENTER, t("睡多久", "Sleep for"), theme::regular(14.0), pal.text2);
+        let mut dh = (s.dur / 60) as usize;
+        let mut dm = ((s.dur % 60) / 5) as usize;
+        let cw = 66.0;
+        let dx1 = drow.right() - 16.0 - cw;
+        let dx0 = dx1 - cw - 6.0;
+        let rdh = Rect::from_min_size(Pos2::new(dx0, drow.center().y - 48.0), Vec2::new(cw, 96.0));
+        let rdm = Rect::from_min_size(Pos2::new(dx1, drow.center().y - 48.0), Vec2::new(cw, 96.0));
+        at(ui, rdh, |ui| Wheel::new("dur_h", 15).compact().no_wrap().unit(t("时", "h")).show(ui, &pal, &mut dh));
+        at(ui, rdm, |ui| Wheel::new("dur_m", 12).compact().step(5).unit(t("分", "m")).show(ui, &pal, &mut dm));
+        s.dur = (dh * 60 + dm * 5).max(5) as u32;
+
+        // summary: how long until bed, and the night at a glance
+        let sy = drow.bottom() + 12.0;
+        let srect = Rect::from_min_size(Pos2::new(body.left() + 20.0, sy), Vec2::new(body.width() - 40.0, 112.0));
+        widgets::card(ui, &pal, srect);
+        let now = Local::now().naive_local();
+        let until = (next_at(s.bed(), now) - now).num_seconds();
+        let until_m = (until + 59) / 60;
+        // minutes already past bedtime tonight (if we are inside the planned sleep window)
+        let past = 1440 - until_m;
+        let late = until_m > 0 && past > 0 && past < s.dur as i64;
+        let p = ui.painter();
+        let (big, small, big_c) = if late {
+            // past bedtime: show how much sleep is still possible before the wake time
+            (hm_text(s.dur as i64 - past), t("现在睡还能睡", "Sleep now for"), pal.accent)
+        } else {
+            (hm_text(until_m), t("后入睡", "until bed"), pal.text)
+        };
+        let big_w = p.layout_no_wrap(big.clone(), theme::medium(22.0), pal.text).size().x;
+        if late {
+            let sw = p.layout_no_wrap(small.to_string(), theme::regular(13.0), pal.text3).size().x;
+            p.text(Pos2::new(srect.left() + 18.0, srect.top() + 30.0), Align2::LEFT_CENTER, small, theme::regular(13.0), pal.text3);
+            p.text(Pos2::new(srect.left() + 24.0 + sw, srect.top() + 28.0), Align2::LEFT_CENTER, big, theme::medium(22.0), big_c);
+        } else {
+            p.text(Pos2::new(srect.left() + 18.0, srect.top() + 28.0), Align2::LEFT_CENTER, big, theme::medium(22.0), big_c);
+            p.text(Pos2::new(srect.left() + 24.0 + big_w, srect.top() + 30.0), Align2::LEFT_CENTER, small, theme::regular(13.0), pal.text3);
+        }
+
+        // timeline
+        let ly = srect.bottom() - 34.0;
+        let lx0 = srect.left() + 18.0;
+        let lx1 = srect.right() - 18.0;
+        let bed_s = fmt_hm(s.bed());
+        let wake_s = fmt_hm(s.wake());
+        let (bed_c, wake_c) = if s.anchor == Anchor::Bed { (pal.text, pal.accent) } else { (pal.accent, pal.text) };
+        p.text(Pos2::new(lx0, ly), Align2::LEFT_CENTER, &bed_s, theme::medium(18.0), bed_c);
+        p.text(Pos2::new(lx1, ly), Align2::RIGHT_CENTER, &wake_s, theme::medium(18.0), wake_c);
+        let tw = p.layout_no_wrap(bed_s, theme::medium(18.0), pal.text).size().x;
+        let a = Pos2::new(lx0 + tw + 14.0, ly);
+        let b = Pos2::new(lx1 - tw - 14.0, ly);
+        p.line_segment([a, b], egui::Stroke::new(1.5, pal.track));
+        p.circle_filled(a, 3.0, pal.text2);
+        p.circle_filled(b, 3.0, pal.accent);
+        p.text(Pos2::new((a.x + b.x) * 0.5, ly - 12.0), Align2::CENTER_CENTER, hm_text(s.dur as i64), theme::regular(12.0), pal.text3);
+        p.text(Pos2::new(lx0, ly + 18.0), Align2::LEFT_CENTER, t("入睡", "bed"), theme::regular(11.0), pal.text3);
+        p.text(Pos2::new(lx1, ly + 18.0), Align2::RIGHT_CENTER, t("起床", "wake"), theme::regular(11.0), pal.text3);
+
+        // reminder
+        let ry = srect.bottom() + 30.0;
+        let row = Rect::from_min_size(Pos2::new(body.left() + 22.0, ry - 15.0), Vec2::new(body.width() - 44.0, 30.0));
+        at(ui, row, |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            widgets::toggle(ui, &pal, &mut s.enabled);
+            ui.add_space(8.0);
+            let dim = if s.enabled { 1.0 } else { 0.45 };
+            ui.scope(|ui| {
+                ui.set_opacity(dim);
+                for m in LEADS {
+                    if widgets::chip(ui, &pal, &lead_label(m), s.lead == m && s.enabled).clicked() {
+                        s.lead = m;
+                        s.enabled = true;
+                    }
+                }
+            });
+        });
+
+        self.sleep = s;
+        // the "until bed" line counts down
+        ui.ctx().request_repaint_after(Duration::from_secs(5));
+    }
+}
+
+fn at<R>(ui: &mut Ui, rect: Rect, f: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)), f).inner
+}
+
+fn hm_text(mins: i64) -> String {
+    i18n::hm(mins)
+}

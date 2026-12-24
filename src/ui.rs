@@ -59,8 +59,8 @@ pub struct View {
     pub unpass_done: bool,
     /// click-through is suspended until this moment (set by the shell)
     pub pass_paused: bool,
-    /// set when the window grows back from the mini clock: the shell keeps it on screen
-    pub expanding: bool,
+    /// asked to switch mode (true = to the mini clock); the shell moves and sizes the window
+    pub switch_to: Option<bool>,
     pub opacity_shown: f64,
     pub passthrough: bool,
     pub context_menu: bool,

@@ -122,10 +122,10 @@ fn logo(p: &egui::Painter, c: Pos2, r: f32, col: Color32, accent: Color32) {
 }
 
 impl View {
+    /// `compact`: the current mode. Each mode keeps its own place and size; the shell restores it.
     pub fn toggle_mini(&mut self, ctx: &egui::Context, compact: bool) {
-        let size = if compact { self.full_size } else { MINI_SIZE };
-        self.expanding = compact;
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        self.switch_to = Some(!compact);
+        ctx.request_repaint();
     }
 
     pub fn set_pinned(&mut self, ctx: &egui::Context, on: bool) {

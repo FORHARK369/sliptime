@@ -41,6 +41,9 @@ struct Saved {
     running: Option<(i64, u64, Option<u64>)>,
     /// physical x, y and logical w, h
     win: Option<(i32, i32, f32, f32)>,
+    /// each mode's own last place and size (same units)
+    big: Option<(i32, i32, f32, f32)>,
+    mini: Option<(i32, i32, f32, f32)>,
     full: Option<(f32, f32)>,
 }
 
@@ -198,8 +201,11 @@ pub struct App {
     title: String,
     dark_applied: Option<(bool, usize)>,
     compact_applied: Option<(bool, bool)>,
-    /// (passthrough, alpha) last given to the window
-    layer_applied: (bool, u8),
+    /// each mode's last rect (physical x, y, logical w, h)
+    big_rect: Option<(i32, i32, f32, f32)>,
+    mini_rect: Option<(i32, i32, f32, f32)>,
+    /// a mode switch is in flight (target: true = mini) until a frame shows that mode
+    switching: Option<bool>,
     system_zh: bool,
     /// last seen timer::Shared::ends, and until when click-through is suspended
     ends_seen: u64,
@@ -276,7 +282,7 @@ pub fn run(show_handle: isize, start_hidden: bool) {
         shadow: saved.shadow.unwrap_or(true),
         unpass_done: saved.unpass_done.unwrap_or(true),
         pass_paused: false,
-        expanding: false,
+        switch_to: None,
         opacity_shown: -10.0,
         passthrough: false,
         context_menu: false,
@@ -287,6 +293,10 @@ pub fn run(show_handle: isize, start_hidden: bool) {
         typed_at: -10.0,
     };
 
+    // each mode's own rect; an older state file only has the one it was closed in
+    let mini_win = saved.win.filter(|w| w.3 < 560.0 || w.2 < 330.0);
+    let big_rect = saved.big.or(if mini_win.is_none() { saved.win } else { None });
+    let mini_rect = saved.mini.or(mini_win);
     let mut app = App {
         ctx,
         view,
@@ -300,7 +310,9 @@ pub fn run(show_handle: isize, start_hidden: bool) {
         title: String::new(),
         dark_applied: None,
         compact_applied: None,
-        layer_applied: (false, 255),
+        big_rect,
+        mini_rect,
+        switching: None,
         system_zh,
         ends_seen: 0,
         pass_until: None,
@@ -332,6 +344,8 @@ impl App {
         s.unpass_done = Some(v.unpass_done);
         s.running = timer::to_saved(v.countdown());
         s.full = Some((v.full_size.x, v.full_size.y));
+        s.big = self.big_rect;
+        s.mini = self.mini_rect;
         if let Some(m) = &self.main {
             if let Ok(p) = m.window.outer_position() {
                 let sz = m.window.inner_size().to_logical::<f32>(m.window.scale_factor());
@@ -405,10 +419,7 @@ impl App {
         let v = &self.view;
         let through = v.passthrough && !v.edge_hot && self.pass_until.is_none();
         let alpha = if v.compact { 255 } else { (v.big_opacity.clamp(crate::chrome::BIG_MIN_OPACITY, 1.0) * 255.0).round() as u8 };
-        if self.layer_applied != (through, alpha) {
-            platform::set_layer(m.hwnd, through, alpha);
-            self.layer_applied = (through, alpha);
-        }
+        platform::set_layer(m.hwnd, through, alpha);
     }
 
     /// A countdown or phase just ended: in click-through mode, let clicks land on the window
@@ -732,24 +743,12 @@ impl App {
             }
         }
         let mut actions = Vec::new();
-        let grow = rest.iter().find_map(|c| match c {
-            ViewportCommand::InnerSize(s) if std::mem::take(&mut self.view.expanding) => Some(*s),
-            _ => None,
-        });
         egui_winit::process_viewport_commands(&self.ctx, &mut m.info, rest, &m.window, &mut actions);
-        // growing back from a mini clock parked at the screen edge: keep the whole window on screen
-        if let (Some(size), Ok(pos)) = (grow, m.window.outer_position()) {
-            let sf = m.window.scale_factor();
-            let (w, h) = ((size.x as f64 * sf) as i32, (size.y as f64 * sf) as i32);
-            let (cx, cy) = platform::cursor_pos();
-            let (l, t, r, b) = platform::window_rect(m.hwnd);
-            let (ax, ay) = if r > l { ((l + r) / 2, (t + b) / 2) } else { (cx, cy) };
-            let (wl, wt, wr, wb) = platform::work_area_at(ax, ay);
-            let x = pos.x.min(wr - w).max(wl);
-            let y = pos.y.min(wb - h).max(wt);
-            if (x, y) != (pos.x, pos.y) {
-                m.window.set_outer_position(PhysicalPosition::new(x, y));
-            }
+        if self.switching == Some(self.view.compact) {
+            self.switching = None;
+        }
+        if let Some(to_mini) = self.view.switch_to.take() {
+            self.switch_mode(to_mini);
         }
         self.apply_layer();
         if std::mem::take(&mut self.view.context_menu) {
@@ -802,6 +801,72 @@ impl App {
         }
     }
 
+    /// The window's current rect (physical x, y, logical w, h).
+    fn current_rect(&self) -> Option<(i32, i32, f32, f32)> {
+        let m = self.main.as_ref()?;
+        let p = m.window.outer_position().ok()?;
+        let sz = m.window.inner_size().to_logical::<f32>(m.window.scale_factor());
+        (sz.width > 0.0 && sz.height > 0.0).then_some((p.x, p.y, sz.width, sz.height))
+    }
+
+    /// Moved or resized: remember it for the mode it belongs to (only that one).
+    fn record_rect(&mut self) {
+        if !self.visible {
+            return;
+        }
+        let Some(r) = self.current_rect() else { return };
+        let mini = self.switching.unwrap_or(self.view.compact);
+        if mini {
+            self.mini_rect = Some(r);
+        } else {
+            self.big_rect = Some(r);
+        }
+    }
+
+    /// Switch between the full window and the mini clock, each at its own last place and
+    /// size, kept inside the work area of the monitor it lands on.
+    fn switch_mode(&mut self, to_mini: bool) {
+        if !self.visible {
+            self.show();
+        }
+        self.record_rect();
+        let Some(m) = &self.main else { return };
+        let sf = m.window.scale_factor();
+        let (l, t, r, _) = platform::window_rect(m.hwnd);
+        let px = |v: f32| (v as f64 * sf).round() as i32;
+        let (x, y, w, h) = if to_mini {
+            self.mini_rect.unwrap_or_else(|| {
+                // first time: by the top-right corner of the full window
+                let s = crate::chrome::MINI_SIZE;
+                (r - px(s.x) - px(16.0), t + px(16.0), s.x, s.y)
+            })
+        } else {
+            self.big_rect.unwrap_or_else(|| {
+                let s = self.view.full_size;
+                (l, t, s.x, s.y)
+            })
+        };
+        let (pw, ph) = (px(w), px(h));
+        let (wl, wt, wr, wb) = platform::work_area_at(x + pw / 2, y + ph / 2);
+        let x = x.min(wr - pw).max(wl);
+        let y = y.min(wb - ph).max(wt);
+        self.switching = Some(to_mini);
+        let _ = m.window.request_inner_size(LogicalSize::new(w, h));
+        m.window.set_outer_position(PhysicalPosition::new(x, y));
+        // the new mode re-applies its backdrop, click-through flags and edge band
+        self.compact_applied = None;
+        platform::set_wide_band(self.view.passthrough);
+        if self.view.passthrough {
+            self.next_poll = Some(Instant::now());
+        }
+        self.view.edge_hot = false;
+        self.view.ghost = false;
+        if let Some(m) = &mut self.main {
+            m.invalidate();
+            m.window.request_redraw();
+        }
+    }
+
     /// While clicks pass through, a thin band along the edge still catches the mouse,
     /// so the menu stays reachable with a right-click.
     fn poll_passthrough(&mut self) {
@@ -824,8 +889,9 @@ impl App {
             self.view.edge_hot = hot;
             self.view.ghost = ghost;
             m.window.request_redraw();
-            self.apply_layer();
         }
+        // re-check the style every tick: a mode switch or winit may have rewritten it
+        self.apply_layer();
     }
 }
 
@@ -954,12 +1020,17 @@ impl ApplicationHandler<Wake> for App {
                 }
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(false) => {
                     m.invalidate();
+                    let resized = matches!(event, WindowEvent::Resized(_));
                     m.window.request_redraw();
                     self.save_at.get_or_insert(Instant::now() + Duration::from_secs(2));
                     self.drops_anchor_moved();
+                    if resized {
+                        self.record_rect();
+                    }
                 }
                 WindowEvent::Moved(_) => {
                     self.drops_anchor_moved();
+                    self.record_rect();
                     self.save_at.get_or_insert(Instant::now() + Duration::from_secs(2));
                 }
                 // input goes through the frame cap (a fast mouse would otherwise drive a frame

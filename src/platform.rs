@@ -57,6 +57,8 @@ mod imp {
 
     /// `passthrough`: clicks go to whatever is under the window.
     /// `alpha` < 255 fades the whole window (backdrop included).
+    /// Cheap to call often: the window style is only written when it differs (other code,
+    /// winit included, may rewrite the extended style behind our back).
     pub fn set_layer(hwnd: isize, passthrough: bool, alpha: u8) {
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         if hwnd == 0 {
@@ -73,10 +75,14 @@ mod imp {
             if layered {
                 want |= WS_EX_LAYERED as isize;
             }
+            let mut cur_alpha = 255u8;
+            if ex & WS_EX_LAYERED as isize != 0 {
+                GetLayeredWindowAttributes(h, std::ptr::null_mut(), &mut cur_alpha, std::ptr::null_mut());
+            }
             if want != ex {
                 SetWindowLongPtrW(h, GWL_EXSTYLE, want);
             }
-            if layered {
+            if layered && (want != ex || cur_alpha != alpha) {
                 SetLayeredWindowAttributes(h, 0, alpha, LWA_ALPHA);
             }
         }

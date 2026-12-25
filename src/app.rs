@@ -39,6 +39,10 @@ struct Saved {
     shadow: Option<bool>,
     unpass_done: Option<bool>,
     running: Option<(i64, u64, Option<u64>)>,
+    /// focus cycle in progress with the saved countdown: (round, resting)
+    phase: Option<(u32, bool)>,
+    /// the saved countdown is a quick break
+    brk: Option<bool>,
     /// physical x, y and logical w, h
     win: Option<(i32, i32, f32, f32)>,
     /// each mode's own last place and size (same units)
@@ -257,10 +261,20 @@ pub fn run(show_handle: isize, start_hidden: bool) {
     crate::i18n::set_en(crate::i18n::resolve(lang, system_zh));
     let accent = platform::accent().unwrap_or([0, 120, 212]);
     let style = saved.style.unwrap_or(0).min(1);
-    let sleep = saved.sleep.unwrap_or_default();
+    let sleep = saved.sleep.unwrap_or_default().sane();
+    let cycle_cfg = saved.cycle.unwrap_or_default().sane();
     let h = timer::new(sleep);
     if let Some(r) = saved.running {
-        h.0.lock().unwrap().countdown = timer::from_saved(r);
+        let mut g = h.0.lock().unwrap();
+        g.countdown = timer::from_saved(r);
+        if !matches!(g.countdown, timer::Countdown::Idle) {
+            g.cycle = saved.phase.map(|(round, rest)| timer::Cycle {
+                cfg: cycle_cfg,
+                round: round.max(1),
+                phase: if rest { timer::Phase::Rest } else { timer::Phase::Focus },
+            });
+            g.brk = g.cycle.is_none() && saved.brk.unwrap_or(false);
+        }
     }
     timer::spawn_waker(h.clone(), ctx.clone());
 
@@ -281,7 +295,7 @@ pub fn run(show_handle: isize, start_hidden: bool) {
         zoom: 1.0,
         h,
         tab: saved.tab.unwrap_or(0).min(1),
-        cd: saved.cd.unwrap_or([0, 25, 0]),
+        cd: saved.cd.map(|[h, m, s]| [h.min(23), m.min(59), s.min(59)]).unwrap_or([0, 25, 0]),
         sleep,
         pal: Pal::new(true, style == 1, accent),
         accent,
@@ -289,7 +303,7 @@ pub fn run(show_handle: isize, start_hidden: bool) {
         style,
         pinned: saved.pinned.unwrap_or(false),
         full_size: full,
-        cycle_cfg: saved.cycle.unwrap_or_default(),
+        cycle_cfg,
         focus_open: false,
         opacity: saved.opacity.unwrap_or(0.85).clamp(crate::chrome::MINI_MIN_OPACITY, 1.0),
         big_opacity: saved.big_opacity.unwrap_or(1.0).clamp(crate::chrome::BIG_MIN_OPACITY, 1.0),
@@ -375,6 +389,11 @@ impl App {
         s.shadow = Some(v.shadow);
         s.unpass_done = Some(v.unpass_done);
         s.running = timer::to_saved(v.countdown());
+        if s.running.is_some() {
+            let g = v.h.0.lock().unwrap();
+            s.phase = g.cycle.map(|c| (c.round, c.phase == timer::Phase::Rest));
+            s.brk = g.brk.then_some(true);
+        }
         s.full = Some((v.full_size.x, v.full_size.y));
         s.big = self.big_rect;
         s.mini = self.mini_rect;
@@ -743,6 +762,7 @@ impl App {
                 self.view.start(timer::Countdown::Running { end: Instant::now() + total, total }, None);
             }
             Msg::StartFocus => self.view.start_cycle(),
+            Msg::StartBreak => self.view.start_break(Duration::from_secs(crate::chrome::BREAK_MIN as u64 * 60)),
             Msg::Mini => {
                 if !self.visible {
                     self.show();
@@ -787,6 +807,7 @@ impl App {
             unpass_done: self.view.unpass_done,
             cd_secs: { let t = self.view.cd_total().as_secs(); if t == 0 { 25 * 60 } else { t } },
             focus_min: self.view.cycle_cfg.focus,
+            break_min: crate::chrome::BREAK_MIN,
             page: 0,
         };
         let scale = el

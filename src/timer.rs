@@ -54,6 +54,13 @@ impl SleepCfg {
             Anchor::Wake => self.time,
         }
     }
+    /// Clamp values read from disk into the ranges the pickers produce.
+    pub fn sane(mut self) -> Self {
+        self.time %= 1440;
+        self.dur = self.dur.clamp(5, 14 * 60 + 55);
+        self.lead = self.lead.min(120);
+        self
+    }
     pub fn remind(&self) -> u32 {
         (self.bed() + 1440 - self.lead) % 1440
     }
@@ -88,6 +95,16 @@ pub struct CycleCfg {
 impl Default for CycleCfg {
     fn default() -> Self {
         Self { focus: 45, rest: 10, rounds: 4, rounds_set: false }
+    }
+}
+
+impl CycleCfg {
+    /// Clamp values read from disk into the ranges the pickers produce.
+    pub fn sane(mut self) -> Self {
+        self.focus = self.focus.clamp(5, 180);
+        self.rest = self.rest.clamp(1, 30);
+        self.rounds = self.rounds.min(12);
+        self
     }
 }
 
@@ -129,6 +146,8 @@ pub struct Shared {
     pub hwnd: isize,
     /// bumps every time a countdown or a focus/break phase ends
     pub ends: u64,
+    /// the running plain countdown is a break (drawn in the rest colour)
+    pub brk: bool,
     sleep_armed: Option<NaiveDateTime>,
     sleep_seen: SleepCfg,
 }
@@ -145,6 +164,7 @@ pub fn new(sleep: SleepCfg) -> Handle {
             dark: true,
             hwnd: 0,
             ends: 0,
+            brk: false,
             sleep_armed: None,
             sleep_seen: SleepCfg { enabled: !sleep.enabled, ..sleep }, // force arming on first pass
         }),
@@ -236,7 +256,8 @@ pub fn spawn_waker(h: Handle, ctx: egui::Context) {
                                 } else {
                                     format!("{} 倒计时结束", fmt_dur(total))
                                 };
-                                fire.push(toast(t("时间到", "Time's up").into(), body));
+                                let title = if g.brk { t("休息结束", "Break's over") } else { t("时间到", "Time's up") };
+                                fire.push(toast(title.into(), body));
                             }
                         }
                     }

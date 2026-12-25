@@ -99,7 +99,24 @@ impl View {
         let mut g = lock.lock().unwrap();
         g.countdown = c;
         g.cycle = cycle;
+        g.brk = false;
         cv.notify_all();
+    }
+
+    /// A plain countdown marked as a break.
+    pub fn start_break(&self, total: Duration) {
+        let (lock, cv) = &*self.h;
+        let mut g = lock.lock().unwrap();
+        g.countdown = Countdown::Running { end: Instant::now() + total, total };
+        g.cycle = None;
+        g.brk = true;
+        cv.notify_all();
+    }
+
+    /// Current countdown is a break: a cycle's rest phase or a quick break.
+    pub fn resting(&self) -> bool {
+        let g = self.h.0.lock().unwrap();
+        g.brk || matches!(g.cycle, Some(Cycle { phase: Phase::Rest, .. }))
     }
 
     pub fn start_cycle(&self) {
@@ -339,12 +356,17 @@ impl View {
                 let pulsing = age < PULSE_SECS;
                 let glow = if pulsing { 0.5 + 0.5 * (tm * 3.2).sin() } else if done { 0.5 } else { 0.0 };
                 let cycle = self.cycle();
-                let resting = matches!(cycle, Some(Cycle { phase: Phase::Rest, .. }));
+                let resting = self.resting();
                 let ring_pal = if resting { Pal { accent: pal.rest, ..pal } } else { pal };
                 widgets::ring(ui, &ring_pal, center, radius, if done { 1.0 } else { frac }, 7.0, glow);
-                if let Some(c) = cycle {
+                let label = match cycle {
+                    Some(c) => Some(c.label()),
+                    None if resting => Some(i18n::t("休息", "Break").to_string()),
+                    None => None,
+                };
+                if let Some(label) = label {
                     let col = if resting { pal.rest } else { pal.text2 };
-                    ui.painter().text(center + Vec2::new(0.0, -46.0), Align2::CENTER_CENTER, c.label(), theme::regular(13.0), col);
+                    ui.painter().text(center + Vec2::new(0.0, -46.0), Align2::CENTER_CENTER, label, theme::regular(13.0), col);
                 }
 
                 let shown = if done { Duration::ZERO } else { left + Duration::from_millis(999) };

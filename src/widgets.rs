@@ -535,6 +535,8 @@ pub enum Icon {
     Focus,
     /// countdown: an hourglass
     Hourglass,
+    /// quick break: a cup
+    Cup,
     /// settings
     Gear,
 }
@@ -595,6 +597,25 @@ pub fn draw_icon(p: &egui::Painter, c: Pos2, s: f32, icon: Icon, fg: Color32) {
                 p.line_segment([c + d * (rb - 0.5), c + d * ro], Stroke::new(s * 0.62, fg));
             }
             p.circle_stroke(c, rb * 0.78, Stroke::new(rb * 0.5, fg));
+        }
+        Icon::Cup => {
+            // mug body, handle on the right, two steam strokes above
+            let st = Stroke::new(w, fg);
+            let (bw, top, bot) = (s * 0.78, c.y - s * 0.25, c.y + s * 1.05);
+            let dx = -s * 0.22;
+            let body = vec![
+                Pos2::new(c.x + dx - bw, top),
+                Pos2::new(c.x + dx + bw, top),
+                Pos2::new(c.x + dx + bw * 0.86, bot),
+                Pos2::new(c.x + dx - bw * 0.86, bot),
+            ];
+            p.add(Shape::convex_polygon(body, fg, Stroke::NONE));
+            let hc = Pos2::new(c.x + dx + bw + s * 0.02, c.y + s * 0.38);
+            p.add(Shape::line(arc(hc, s * 0.42, -PI * 0.5, PI * 0.5), st));
+            for k in [-0.38f32, 0.38] {
+                let x = c.x + dx + bw * k;
+                p.line_segment([Pos2::new(x, top - s * 0.32), Pos2::new(x, top - s * 1.0)], Stroke::new(w * 0.85, fg));
+            }
         }
         Icon::Hourglass => {
             let (hw, hh) = (s * 0.8, s * 1.1);

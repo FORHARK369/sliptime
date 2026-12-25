@@ -18,6 +18,8 @@ pub const CONTENT_SIZE: Vec2 = Vec2::new(380.0, 600.0);
 pub const MAX_ZOOM: f32 = 1.75;
 /// zoom moves in steps so text is rasterised at a handful of sizes, not one per resize pixel
 pub const ZOOM_STEP: f32 = 0.05;
+/// quick break length from the mini clock menu, minutes
+pub const BREAK_MIN: u32 = 15;
 
 /// Content zoom for a full window of `logical` size: the largest step at which the base page
 /// still fits, 1 .. MAX_ZOOM. The mini clock (and the squeezed sizes) stay at 1.
@@ -297,7 +299,7 @@ impl View {
                     Countdown::Idle => unreachable!(),
                 };
                 let t = now_t as f32;
-                let resting = matches!(self.cycle(), Some(c) if c.phase == crate::timer::Phase::Rest);
+                let resting = self.resting();
                 let age = crate::ui::done_age(&ctx, done);
                 let pulsing = age < crate::ui::PULSE_SECS;
                 let col = if pulsing {

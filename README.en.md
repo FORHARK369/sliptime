@@ -37,4 +37,4 @@ Two builds: **SlipTime.exe** (CPU-drawn, smallest memory) and **SlipTime-GPU.exe
 | Empty space in the full window | Drag to move |
 | Space / Esc / Ctrl+Tab | Start–pause / reset / switch page |
 
-Right-click the window or the tray icon for the menu; set-once options (start with Windows, style, text color, language, shadow, pause click-through when done) live under Settings. With the last one on, a finished timer in click-through mode becomes clickable again until you click once or 10 s pass (the droplets are always clickable).
+Right-click the window or the tray icon for the menu; on the mini clock it starts with a quick row: Timer | Break (15 min) | Focus; set-once options (start with Windows, style, text color, language, shadow, pause click-through when done) live under Settings. With the last one on, a finished timer in click-through mode becomes clickable again until you click once or 10 s pass (the droplets are always clickable).

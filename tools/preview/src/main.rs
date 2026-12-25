@@ -82,7 +82,7 @@ fn main() {
     let t_end: f64 = std::env::var("PREVIEW_T").ok().and_then(|v| v.parse().ok()).unwrap_or(1.2);
     let side = match std::env::var("PREVIEW_SIDE").as_deref() { Ok("above") => drops::Side::Above, Ok("left") => drops::Side::Left, Ok("right") => drops::Side::Right, _ => drops::Side::Below };
     let mut dm = drops::Model { side, born: 0.0, closing: None, body: 0.85 };
-    let mut model = menu::Model { compact: true, visible: true, pinned: true, passthrough: false, autostart: true, style: glassy as usize, opacity: 0.72, big_opacity: 1.0, text_theme: 0, lang: 0, shadow: true, tint: chrome::DEFAULT_TINT, unpass_done: true, cd_secs: 25 * 60, focus_min: 45, page: (scene == "menu-set") as usize };
+    let mut model = menu::Model { compact: true, visible: true, pinned: true, passthrough: false, autostart: true, style: glassy as usize, opacity: 0.72, big_opacity: 1.0, text_theme: 0, lang: 0, shadow: true, tint: chrome::DEFAULT_TINT, unpass_done: true, cd_secs: 25 * 60, focus_min: 45, break_min: chrome::BREAK_MIN, page: (scene == "menu-set") as usize };
     let (lw, lh) = if menu_scene { (menu::WIDTH, menu::height(&model)) } else { (lw, lh) };
     let (lw, lh) = if drops_scene { let s = drops::size(side); (s.x, s.y) } else { (lw, lh) };
     let mut r = raster::Raster::default();

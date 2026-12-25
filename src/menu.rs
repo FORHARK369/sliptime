@@ -29,6 +29,7 @@ pub enum Msg {
     UnpassDone,
     StartCountdown,
     StartFocus,
+    StartBreak,
     /// switch between the full window and the mini clock
     Mini,
     Hide,
@@ -54,6 +55,7 @@ pub struct Model {
     /// countdown length the quick-start row would use (seconds), and focus minutes
     pub cd_secs: u64,
     pub focus_min: u32,
+    pub break_min: u32,
     /// 0 = main, 1 = settings
     pub page: usize,
 }
@@ -198,26 +200,26 @@ pub fn draw(ui: &mut Ui, pal: &Pal, m: &mut Model) -> (Vec<Msg>, bool) {
         return (out, close);
     }
 
-    // ---- quick start (mini clock): countdown | focus
+    // ---- quick start (mini clock): countdown | break | focus
     if m.compact {
-        let r = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + QUICK));
-        let mid = r.center().x;
-        let halves = [
-            (Rect::from_min_max(r.min, Pos2::new(mid - 2.0, r.max.y)), Icon::Hourglass, pal.accent, t("倒计时", "Timer"), crate::timer::fmt_dur(std::time::Duration::from_secs(m.cd_secs)), Msg::StartCountdown),
-            (Rect::from_min_max(Pos2::new(mid + 2.0, r.min.y), r.max), Icon::Focus, pal.rest, t("专注", "Focus"), format!("{} {}", m.focus_min, t("分", "min")), Msg::StartFocus),
+        let w = (x1 - x0 - 4.0) / 3.0;
+        let cells = [
+            (Icon::Hourglass, pal.text2, t("倒计时", "Timer"), crate::timer::fmt_dur(std::time::Duration::from_secs(m.cd_secs)), Msg::StartCountdown),
+            (Icon::Cup, pal.rest, t("休息", "Break"), format!("{} {}", m.break_min, t("分", "min")), Msg::StartBreak),
+            (Icon::Focus, pal.accent, t("专注", "Focus"), format!("{} {}", m.focus_min, t("分", "min")), Msg::StartFocus),
         ];
-        for (i, (hr, icon, col, name, extra, msg)) in halves.into_iter().enumerate() {
+        for (i, (icon, col, name, extra, msg)) in cells.into_iter().enumerate() {
+            let left = x0 + i as f32 * (w + 2.0);
+            let hr = Rect::from_min_max(Pos2::new(left, y), Pos2::new(left + w, y + QUICK));
             let resp = ui.interact(hr, Id::new(("quick", i)), Sense::click());
             let cell = hr.shrink2(Vec2::new(0.0, 2.0));
-            // resting tint so the two halves read as buttons
+            // resting tint so the cells read as buttons
             let _h = hover_fill(ui, pal, cell, &resp, 0.6);
-            let ic = Pos2::new(hr.left() + 20.0, hr.center().y);
-            widgets::draw_icon(ui.painter(), ic, 4.8, icon, col);
-            let tx = hr.left() + 34.0;
-            let g = ui.painter().layout_no_wrap(name.to_string(), theme::medium(13.0), pal.text);
-            let nw = g.size().x;
-            ui.painter().text(Pos2::new(tx, hr.center().y), Align2::LEFT_CENTER, name, theme::medium(13.0), pal.text);
-            ui.painter().text(Pos2::new(tx + nw + 5.0, hr.center().y + 0.5), Align2::LEFT_CENTER, extra, theme::regular(11.0), pal.text3);
+            let ic = Pos2::new(hr.left() + 15.0, hr.center().y);
+            widgets::draw_icon(ui.painter(), ic, 4.6, icon, col);
+            let tx = hr.left() + 27.0;
+            ui.painter().text(Pos2::new(tx, hr.center().y - 7.5), Align2::LEFT_CENTER, name, theme::medium(13.0), pal.text);
+            ui.painter().text(Pos2::new(tx, hr.center().y + 8.5), Align2::LEFT_CENTER, extra, theme::regular(11.0), pal.text3);
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }

@@ -22,27 +22,66 @@ jobs:
       - run: cargo build --release --locked --features gpu
       - run: copy target\release\sliptime.exe dist\SlipTime-GPU.exe
         shell: cmd
-      - run: |
-          Get-ChildItem dist\*.exe | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } | Out-File -Encoding ascii dist\SHA256SUMS.txt
-        shell: pwsh
       - uses: actions/upload-artifact@v4
         with:
           name: SlipTime-windows-x64
           path: dist/*
+  macos:
+    # cross-built on Linux (zig as the linker, Apple's SDK headers/stubs): no Mac runner needed
+    runs-on: ubuntu-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Toolchain
+        run: |
+          pip install ziglang==0.13.0 cargo-zigbuild
+          curl -fsSL https://github.com/joseluisq/macosx-sdks/releases/download/14.5/MacOSX14.5.sdk.tar.xz | tar -xJ -C "$RUNNER_TEMP"
+          echo "SDKROOT=$RUNNER_TEMP/MacOSX14.5.sdk" >> "$GITHUB_ENV"
+          curl -fsSL https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz | tar -xz -C "$RUNNER_TEMP"
+          echo "$(dirname $(find "$RUNNER_TEMP" -name rcodesign -type f | head -1))" >> "$GITHUB_PATH"
+      - run: cargo zigbuild --release --locked --target universal2-apple-darwin
+      - name: Bundle app
+        run: |
+          set -e
+          APP=dist/SlipTime.app
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp target/universal2-apple-darwin/release/sliptime "$APP/Contents/MacOS/SlipTime"
+          cp assets/app.icns "$APP/Contents/Resources/AppIcon.icns"
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          sed "s/@VERSION@/$VERSION/g" assets/Info.plist > "$APP/Contents/Info.plist"
+          file "$APP/Contents/MacOS/SlipTime"
+          rcodesign sign "$APP"
+          cd dist
+          zip -qry SlipTime-macOS.zip SlipTime.app
+          rm -rf SlipTime.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SlipTime-macos
+          path: dist/SlipTime-macOS.zip
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: windows
+    needs: [windows, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: SlipTime-windows-x64
           path: dist
+          merge-multiple: true
+      - run: |
+          cd dist
+          sha256sum SlipTime.exe SlipTime-GPU.exe SlipTime-macOS.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/SlipTime.exe
             dist/SlipTime-GPU.exe
+            dist/SlipTime-macOS.zip
             dist/SHA256SUMS.txt

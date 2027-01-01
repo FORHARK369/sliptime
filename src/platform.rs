@@ -1,9 +1,83 @@
-//! Thin Windows glue: Mica backdrop, accent colour, single instance, autostart.
-//! Every function has a harmless fallback on other platforms so the UI code stays clean.
+//! Thin OS glue: backdrop, accent colour, frame, single instance, autostart. Windows here,
+//! macOS in platform_mac.rs, harmless fallbacks elsewhere (the preview tool).
 
 /// Hit-test codes shared with the app (WM_NCHITTEST values).
 pub const HT_NOWHERE: u32 = 0;
 pub const HT_CLIENT: u32 = 1;
+
+/// Border hit-test codes (WM_NCHITTEST values, also used on macOS for the edge band).
+pub const HT_LEFT: u32 = 10;
+pub const HT_RIGHT: u32 = 11;
+pub const HT_TOP: u32 = 12;
+pub const HT_TOPLEFT: u32 = 13;
+pub const HT_TOPRIGHT: u32 = 14;
+pub const HT_BOTTOM: u32 = 15;
+pub const HT_BOTTOMLEFT: u32 = 16;
+pub const HT_BOTTOMRIGHT: u32 = 17;
+
+/// Hit-test code for a screen point against a window body (physical l, t, r, b): a border
+/// code on the band along its edge, HT_CLIENT inside, HT_NOWHERE outside. `scale`: physical
+/// px per logical px; `wide`: click-through mode, where only the corner squares are border.
+#[allow(dead_code)]
+pub fn edge_code((l, t, r, b): (i32, i32, i32, i32), x: i32, y: i32, scale: f32, wide: bool) -> u32 {
+    if x < l || x >= r || y < t || y >= b {
+        return HT_NOWHERE;
+    }
+    let (w, h) = (r - l, b - t);
+    if wide {
+        // click-through: only the four corner squares catch the mouse
+        let c = ((crate::chrome::HOT_CORNER * scale).round() as i32).min(w / 3).min(h / 3).max(1);
+        let (cl, cr, ct, cb) = (x < l + c, x >= r - c, y < t + c, y >= b - c);
+        return match (cl, cr, ct, cb) {
+            (true, _, true, _) => HT_TOPLEFT,
+            (_, true, true, _) => HT_TOPRIGHT,
+            (true, _, _, true) => HT_BOTTOMLEFT,
+            (_, true, _, true) => HT_BOTTOMRIGHT,
+            _ => HT_CLIENT,
+        };
+    }
+    let (edge, corner) = (crate::chrome::EDGE, crate::chrome::CORNER);
+    // a tiny window keeps a usable middle
+    let e = ((edge * scale).round() as i32).min(h / 4).min(w / 4).max(1);
+    let c = ((corner * scale).round() as i32).min(w / 3).min(h / 3).max(e);
+    let (on_l, on_r, on_t, on_b) = (x < l + e, x >= r - e, y < t + e, y >= b - e);
+    let (near_l, near_r, near_t, near_b) = (x < l + c, x >= r - c, y < t + c, y >= b - c);
+    if (on_t && near_l) || (on_l && near_t) {
+        HT_TOPLEFT
+    } else if (on_t && near_r) || (on_r && near_t) {
+        HT_TOPRIGHT
+    } else if (on_b && near_l) || (on_l && near_b) {
+        HT_BOTTOMLEFT
+    } else if (on_b && near_r) || (on_r && near_b) {
+        HT_BOTTOMRIGHT
+    } else if on_l {
+        HT_LEFT
+    } else if on_r {
+        HT_RIGHT
+    } else if on_t {
+        HT_TOP
+    } else if on_b {
+        HT_BOTTOM
+    } else {
+        HT_CLIENT
+    }
+}
+
+/// A monitor: its whole rect and work area (physical l, t, r, b) and its scale factor.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Monitor {
+    pub rect: (i32, i32, i32, i32),
+    pub work: (i32, i32, i32, i32),
+    pub scale: f64,
+}
+
+impl Monitor {
+    /// From a saved (work area, scale); the work area stands in for the monitor rect.
+    pub fn from_saved(w: (i32, i32, i32, i32, f32)) -> Self {
+        let r = (w.0, w.1, w.2, w.3);
+        Monitor { rect: r, work: r, scale: (w.4 as f64).max(0.5) }
+    }
+}
 
 #[cfg(windows)]
 mod imp {
@@ -91,7 +165,7 @@ mod imp {
     // its own resize loop. Right-click on the band opens the menu instead. The mini clock's
     // shadow margin is not part of the window as far as the mouse goes.
 
-    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
     use std::sync::Mutex;
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
@@ -109,7 +183,7 @@ mod imp {
     #[allow(clippy::type_complexity)]
     static ON_MENU: Mutex<Option<Box<dyn Fn(i32, i32) + Send>>> = Mutex::new(None);
 
-    /// Click-through mode widens the band (it is all that still catches the mouse).
+    /// Click-through mode: only the corner squares catch the mouse.
     pub fn set_wide_band(on: bool) {
         WIDE_BAND.store(on, Ordering::Relaxed);
     }
@@ -129,37 +203,8 @@ mod imp {
                 (l, t, r, b) = (l + i, t + i, r - i, b - i);
             }
         }
-        if x < l || x >= r || y < t || y >= b {
-            return wm::HTNOWHERE;
-        }
         let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd as HWND) }.max(96) as f32 / 96.0;
-        let wide = WIDE_BAND.load(Ordering::Relaxed);
-        let (edge, corner) = if wide { (crate::chrome::BAND, crate::chrome::BAND + 6.0) } else { (crate::chrome::EDGE, crate::chrome::CORNER) };
-        let (w, h) = (r - l, b - t);
-        // a tiny window keeps a usable middle
-        let e = ((edge * dpi).round() as i32).min(h / 4).min(w / 4).max(1);
-        let c = ((corner * dpi).round() as i32).min(w / 3).min(h / 3).max(e);
-        let (on_l, on_r, on_t, on_b) = (x < l + e, x >= r - e, y < t + e, y >= b - e);
-        let (near_l, near_r, near_t, near_b) = (x < l + c, x >= r - c, y < t + c, y >= b - c);
-        if (on_t && near_l) || (on_l && near_t) {
-            wm::HTTOPLEFT
-        } else if (on_t && near_r) || (on_r && near_t) {
-            wm::HTTOPRIGHT
-        } else if (on_b && near_l) || (on_l && near_b) {
-            wm::HTBOTTOMLEFT
-        } else if (on_b && near_r) || (on_r && near_b) {
-            wm::HTBOTTOMRIGHT
-        } else if on_l {
-            wm::HTLEFT
-        } else if on_r {
-            wm::HTRIGHT
-        } else if on_t {
-            wm::HTTOP
-        } else if on_b {
-            wm::HTBOTTOM
-        } else {
-            wm::HTCLIENT
-        }
+        super::edge_code((l, t, r, b), x, y, dpi, WIDE_BAND.load(Ordering::Relaxed))
     }
 
     fn is_border(ht: u32) -> bool {
@@ -170,15 +215,428 @@ mod imp {
         ((lp & 0xFFFF) as u16 as i16 as i32, ((lp >> 16) & 0xFFFF) as u16 as i16 as i32)
     }
 
-    /// The style a window of ours may have: never a system menu (it brings DWM caption
-    /// buttons), never a maximize box; a bare window also has no caption and no minimize box.
+    /// The style a window of ours may have: never a maximize box, always a minimize box (the
+    /// taskbar minimizes only windows with one). A framed window has no system menu: with a
+    /// caption and the frame extended over the client, DWM would draw caption buttons. A bare
+    /// window has no caption and no DWM frame, so it keeps the system menu the taskbar also
+    /// asks for; the menu itself never opens (WM_SYSCOMMAND SC_KEYMENU / SC_MOUSEMENU).
     /// WS_THICKFRAME stays: the system resize loop (SC_SIZE) refuses windows without it.
     fn masked(st: u32, bare: bool) -> u32 {
-        let mut st = st & !(wm::WS_SYSMENU | wm::WS_MAXIMIZEBOX);
+        let st = (st & !wm::WS_MAXIMIZEBOX) | wm::WS_MINIMIZEBOX;
         if bare {
-            st &= !(wm::WS_CAPTION | wm::WS_MINIMIZEBOX);
+            (st & !wm::WS_CAPTION) | wm::WS_SYSMENU
+        } else {
+            st & !wm::WS_SYSMENU
         }
-        st
+    }
+
+    // ------------------------------------------------------------ live resize
+    //
+    // WM_SIZING applies crate::sizing to every step of an edge drag: the full window's
+    // minimum, the mini clock's minimum and aspect range, and the switch between the two.
+    // A switch happens in place (the edges not being dragged stay put) and the drag carries
+    // on from the new edge: later proposals are shifted by the jump, so the edge keeps
+    // following the mouse's movement instead of snapping back to where the cursor is.
+
+    /// mode and shadow margin (logical px, f32 bits) the app is in
+    static SIZE_MINI: AtomicBool = AtomicBool::new(false);
+    static SIZE_PAD: AtomicU32 = AtomicU32::new(0);
+    /// mode a drag switched to that the app has not picked up yet: -1 none, 0 full, 1 mini
+    static SIZE_FLIP: AtomicI32 = AtomicI32::new(-1);
+    /// the system's move/size loop running now is a resize (it has sent WM_SIZING)
+    static SIZING_NOW: AtomicBool = AtomicBool::new(false);
+
+    struct Drag {
+        /// added to the system's proposed edges (physical l, t, r, b)
+        shift: [i32; 4],
+        flipped: bool,
+        /// the window's own DPI scale: logical rules × scale = physical edges
+        scale: f32,
+    }
+    static DRAG: Mutex<Drag> = Mutex::new(Drag { shift: [0; 4], flipped: false, scale: 1.0 });
+
+    /// The mode and mini shadow margin live resizing works with.
+    pub fn set_size_rules(_hwnd: isize, mini: bool, pad: f32) {
+        SIZE_MINI.store(mini, Ordering::Relaxed);
+        SIZE_PAD.store(pad.to_bits(), Ordering::Relaxed);
+    }
+
+    /// An edge resize of the main window is in progress (as opposed to a move).
+    pub fn live_sizing() -> bool {
+        SIZING_NOW.load(Ordering::Relaxed)
+    }
+
+    /// The mode an edge drag switched the window to, once.
+    pub fn take_size_flip() -> Option<bool> {
+        match SIZE_FLIP.swap(-1, Ordering::Relaxed) {
+            -1 => None,
+            v => Some(v == 1),
+        }
+    }
+
+    unsafe fn drag_begin(hwnd: HWND) {
+        SIZING_NOW.store(false, Ordering::Relaxed);
+        if let Ok(mut d) = DRAG.lock() {
+            *d = Drag {
+                shift: [0; 4],
+                flipped: false,
+                scale: windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.0,
+            };
+        }
+    }
+
+    unsafe fn drag_step(edge: u32, rc: &mut RECT) {
+        use crate::sizing;
+        let e = sizing::Edges::from_wmsz(edge);
+        SIZING_NOW.store(true, Ordering::Relaxed);
+        let Ok(mut d) = DRAG.lock() else { return };
+        let mini = match SIZE_FLIP.load(Ordering::Relaxed) {
+            -1 => SIZE_MINI.load(Ordering::Relaxed),
+            v => v == 1,
+        };
+        let pad = f32::from_bits(SIZE_PAD.load(Ordering::Relaxed));
+        let sh = d.shift;
+        let p = [
+            rc.left + if e.l { sh[0] } else { 0 },
+            rc.top + if e.t { sh[1] } else { 0 },
+            rc.right + if e.r { sh[2] } else { 0 },
+            rc.bottom + if e.b { sh[3] } else { 0 },
+        ];
+        let s = d.scale;
+        let size = egui::vec2((p[2] - p[0]) as f32 / s, (p[3] - p[1]) as f32 / s);
+        let (out, now_mini) = sizing::live(mini, d.flipped, size, e, pad);
+        let o = sizing::anchor(p, e, (out.x * s).round() as i32, (out.y * s).round() as i32);
+        if now_mini != mini {
+            SIZE_FLIP.store(now_mini as i32, Ordering::Relaxed);
+            d.flipped = true;
+            let dragged = [e.l, e.t, e.r, e.b];
+            for i in 0..4 {
+                if dragged[i] {
+                    d.shift[i] += o[i] - p[i];
+                }
+            }
+        }
+        (rc.left, rc.top, rc.right, rc.bottom) = (o[0], o[1], o[2], o[3]);
+    }
+
+    // ------------------------------------------------------------ taskbar button
+    //
+    // The shell minimizes the foreground window itself (WM_SYSCOMMAND SC_MINIMIZE, given the
+    // styles above). Any other click on our button only activates the window, so that case is
+    // caught here: an activation (WA_ACTIVE) the shell made from a click on the taskbar, for a
+    // window that was already on screen (not minimized, not just shown or restored, topmost or
+    // at most half covered by the windows above it before the activation raised it) turns
+    // into a minimize. The z-order before the raise is read at the raise's own
+    // WM_WINDOWPOSCHANGING, which comes before WM_ACTIVATE.
+
+    const WM_APP_MINIMIZE: u32 = wm::WM_APP + 0x51;
+    /// activations until then come from a show/restore, not a taskbar toggle
+    static QUIET_UNTIL: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    /// the main window is minimized (last WM_SIZE)
+    static WAS_ICONIC: AtomicBool = AtomicBool::new(false);
+    /// (when, window was minimized, window was mostly covered) just before the last raise
+    static BEFORE_RAISE: Mutex<Option<(std::time::Instant, bool, bool)>> = Mutex::new(None);
+
+    fn quiet_for(ms: u64) {
+        if let Ok(mut q) = QUIET_UNTIL.lock() {
+            *q = Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
+        }
+    }
+
+    fn quiet() -> bool {
+        QUIET_UNTIL.lock().ok().and_then(|q| *q).is_some_and(|t| std::time::Instant::now() < t)
+    }
+
+    /// The window (or the root of it) is the taskbar, on any monitor.
+    fn is_taskbar(h: HWND) -> bool {
+        if h.is_null() {
+            return false;
+        }
+        unsafe {
+            let root = wm::GetAncestor(h, wm::GA_ROOT);
+            let mut buf = [0u16; 32];
+            let n = wm::GetClassNameW(root, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+            let name = String::from_utf16_lossy(&buf[..n]);
+            name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
+        }
+    }
+
+    /// Shown by us (tray, second launch, menu): the next activation is not a taskbar toggle.
+    pub fn taskbar_reset() {
+        quiet_for(800);
+    }
+
+    fn cursor_on_taskbar() -> bool {
+        let (x, y) = cursor_pos();
+        is_taskbar(unsafe { wm::WindowFromPoint(POINT { x, y }) })
+    }
+
+    fn own_process(h: HWND) -> bool {
+        let mut pid = 0u32;
+        unsafe { wm::GetWindowThreadProcessId(h, &mut pid) };
+        pid == unsafe { GetCurrentProcessId() }
+    }
+
+    /// The visible frame of a window (without the invisible resize borders).
+    unsafe fn frame_rect(h: HWND) -> RECT {
+        let mut r: RECT = std::mem::zeroed();
+        if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut r as *mut _ as _, std::mem::size_of::<RECT>() as u32) < 0 {
+            wm::GetWindowRect(h, &mut r);
+        }
+        r
+    }
+
+    /// More than half of the window's body lies under other apps' windows above it.
+    unsafe fn mostly_covered(hwnd: HWND) -> bool {
+        let (l, t, r, b) = window_rect(hwnd as isize);
+        let i = INSET.load(Ordering::Relaxed);
+        let (l, t, r, b) = if r - l > 4 * i && b - t > 4 * i { (l + i, t + i, r - i, b - i) } else { (l, t, r, b) };
+        if r <= l || b <= t {
+            return false;
+        }
+        let mut above = Vec::new();
+        let mut h = wm::GetWindow(hwnd, wm::GW_HWNDPREV);
+        let mut n = 0;
+        while !h.is_null() && n < 400 {
+            n += 1;
+            let ex = wm::GetWindowLongPtrW(h, wm::GWL_EXSTYLE) as u32;
+            let mut cloaked = 0u32;
+            DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, &mut cloaked as *mut _ as _, 4);
+            if wm::IsWindowVisible(h) != 0 && wm::IsIconic(h) == 0 && cloaked == 0 && ex & wm::WS_EX_TRANSPARENT == 0 && !is_taskbar(h) && !own_process(h) {
+                let f = frame_rect(h);
+                if f.right > l && f.left < r && f.bottom > t && f.top < b {
+                    above.push(f);
+                }
+            }
+            h = wm::GetWindow(h, wm::GW_HWNDPREV);
+        }
+        const N: i32 = 6;
+        let mut hit = 0;
+        for gy in 0..N {
+            for gx in 0..N {
+                let x = l + (r - l) * (2 * gx + 1) / (2 * N);
+                let y = t + (b - t) * (2 * gy + 1) / (2 * N);
+                if above.iter().any(|f| x >= f.left && x < f.right && y >= f.top && y < f.bottom) {
+                    hit += 1;
+                }
+            }
+        }
+        hit * 2 > N * N
+    }
+
+    /// The window counts as on screen: topmost, or not mostly covered.
+    unsafe fn on_screen(hwnd: HWND) -> bool {
+        let ex = wm::GetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE) as u32;
+        ex & wm::WS_EX_TOPMOST != 0 || !mostly_covered(hwnd)
+    }
+
+    /// WM_ACTIVATE (WA_ACTIVE, not minimized): came from a click on our taskbar button while
+    /// the window was on screen.
+    unsafe fn taskbar_toggle(hwnd: HWND, prev: HWND) -> bool {
+        if quiet() || wm::IsIconic(hwnd) != 0 || !cursor_on_taskbar() {
+            return false;
+        }
+        // our own popup closing, or another app's window that a taskbar click just minimized
+        // handing the activation on
+        if !prev.is_null() && (own_process(prev) || wm::IsIconic(prev) != 0) {
+            return false;
+        }
+        let recent = BEFORE_RAISE.lock().ok().and_then(|g| *g).filter(|s| s.0.elapsed() < std::time::Duration::from_millis(400));
+        match recent {
+            Some((_, iconic, covered)) => !iconic && !covered,
+            // no raise: it already was the top of its band
+            None => on_screen(hwnd),
+        }
+    }
+
+    // ------------------------------------------------------------ floating mini clock
+    //
+    // The mini clock stays on screen through the shell's "show the desktop" actions: Win+D and
+    // the taskbar corner, Win+M and minimize all, Aero Shake. The shell minimizes windows for
+    // these, and Show Desktop also raises the desktop window above every window that is not
+    // topmost. A minimize of the mini clock this process did not start is undone at once,
+    // without activation (at most a few times in a row, so nothing can loop). While the
+    // raised desktop is in front, the clock sits in the topmost band; once another window
+    // takes the foreground it goes back below that window. Minimizing from the taskbar button
+    // and our own paths still work: they mark the minimize as ours first (SELF_MIN).
+
+    const WM_APP_UNMIN: u32 = wm::WM_APP + 0x52;
+    const DESK_TIMER: usize = 0x5D17;
+    /// a minimize until then is ours (taskbar button, WM_APP_MINIMIZE)
+    static SELF_MIN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    /// the clock is pinned on top by the user
+    static PINNED: AtomicBool = AtomicBool::new(false);
+    /// the clock is in the topmost band only because the desktop is shown
+    static LIFTED: AtomicBool = AtomicBool::new(false);
+    /// recent undone minimizes: (first of the run, count)
+    static UNMINS: Mutex<Option<(std::time::Instant, u32)>> = Mutex::new(None);
+    /// the desktop became the foreground window at
+    static DESK_SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static HOOK: AtomicIsize = AtomicIsize::new(0);
+
+    /// The user's pin: a pinned clock is topmost anyway and is never lowered here.
+    pub fn set_pinned(on: bool) {
+        PINNED.store(on, Ordering::Relaxed);
+    }
+
+    /// The clock is topmost for the shown desktop, not by the user's pin.
+    pub fn lifted() -> bool {
+        LIFTED.load(Ordering::Relaxed)
+    }
+
+    fn allow_min() {
+        if let Ok(mut g) = SELF_MIN.lock() {
+            *g = Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
+        }
+    }
+
+    fn take_min() -> bool {
+        SELF_MIN.lock().ok().and_then(|mut g| g.take()).is_some_and(|t| std::time::Instant::now() < t)
+    }
+
+    /// One more undo of a foreign minimize is allowed (four within three seconds).
+    fn may_unmin() -> bool {
+        let Ok(mut g) = UNMINS.lock() else { return false };
+        let now = std::time::Instant::now();
+        match *g {
+            Some((t0, n)) if now.duration_since(t0) < std::time::Duration::from_secs(3) => {
+                *g = Some((t0, n + 1));
+                n < 4
+            }
+            _ => {
+                *g = Some((now, 1));
+                true
+            }
+        }
+    }
+
+    fn win_key() -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        unsafe { GetAsyncKeyState(VK_LWIN as i32) < 0 || GetAsyncKeyState(VK_RWIN as i32) < 0 }
+    }
+
+    /// The pointer is on the taskbar, away from the Show Desktop strip at its far end.
+    unsafe fn on_taskbar_button() -> bool {
+        let (x, y) = cursor_pos();
+        let h = wm::WindowFromPoint(POINT { x, y });
+        if !is_taskbar(h) {
+            return false;
+        }
+        let root = wm::GetAncestor(h, wm::GA_ROOT);
+        let mut r: RECT = std::mem::zeroed();
+        wm::GetWindowRect(root, &mut r);
+        let edge = 16 * windows_sys::Win32::UI::HiDpi::GetDpiForWindow(root).max(96) as i32 / 96;
+        if r.right - r.left >= r.bottom - r.top {
+            let rtl = wm::GetWindowLongPtrW(root, wm::GWL_EXSTYLE) as u32 & wm::WS_EX_LAYOUTRTL != 0;
+            if rtl {
+                x > r.left + edge
+            } else {
+                x < r.right - edge
+            }
+        } else {
+            y < r.bottom - edge
+        }
+    }
+
+    fn class_of(h: HWND) -> String {
+        let mut buf = [0u16; 32];
+        let n = unsafe { wm::GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
+        String::from_utf16_lossy(&buf[..n])
+    }
+
+    fn is_desktop(h: HWND) -> bool {
+        !h.is_null() && matches!(class_of(h).as_str(), "Progman" | "WorkerW")
+    }
+
+    /// The top-level window that holds the desktop icons: a WorkerW, or Progman itself.
+    unsafe fn icons_host() -> HWND {
+        let (worker, view) = (wide("WorkerW"), wide("SHELLDLL_DefView"));
+        let mut w: HWND = std::ptr::null_mut();
+        loop {
+            w = wm::FindWindowExW(std::ptr::null_mut(), w, worker.as_ptr(), std::ptr::null());
+            if w.is_null() {
+                break;
+            }
+            if !wm::FindWindowExW(w, std::ptr::null_mut(), view.as_ptr(), std::ptr::null()).is_null() {
+                return w;
+            }
+        }
+        wm::GetShellWindow()
+    }
+
+    /// `a` lies above `b` in the window order.
+    unsafe fn is_above(a: HWND, b: HWND) -> bool {
+        let mut h = wm::GetWindow(b, wm::GW_HWNDPREV);
+        let mut n = 0;
+        while !h.is_null() && n < 2000 {
+            if h == a {
+                return true;
+            }
+            h = wm::GetWindow(h, wm::GW_HWNDPREV);
+            n += 1;
+        }
+        false
+    }
+
+    const FLOAT_POS: u32 = wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOACTIVATE | wm::SWP_NOOWNERZORDER;
+
+    /// Follow the desktop: lift the clock over a raised desktop in front, lower it after.
+    /// The desktop is raised some time after it takes the foreground, so the order is looked
+    /// at again on a timer for as long as it stays in front.
+    unsafe fn desk_check(hwnd: HWND) {
+        let fg = wm::GetForegroundWindow();
+        let floating = sub_of(hwnd).is_some_and(|s| s.bare) && wm::IsWindowVisible(hwnd) != 0 && wm::IsIconic(hwnd) == 0 && !PINNED.load(Ordering::Relaxed);
+        if is_desktop(fg) && floating {
+            if !LIFTED.load(Ordering::Relaxed) {
+                let host = icons_host();
+                if !host.is_null() && is_above(host, hwnd) {
+                    LIFTED.store(true, Ordering::Relaxed);
+                    wm::SetWindowPos(hwnd, wm::HWND_TOPMOST, 0, 0, 0, 0, FLOAT_POS);
+                }
+            }
+            let since = DESK_SINCE.lock().ok().map(|mut g| *g.get_or_insert_with(std::time::Instant::now));
+            let early = since.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3));
+            wm::SetTimer(hwnd, DESK_TIMER, if early { 150 } else { 1000 }, None);
+            return;
+        }
+        wm::KillTimer(hwnd, DESK_TIMER);
+        if let Ok(mut g) = DESK_SINCE.lock() {
+            *g = None;
+        }
+        if LIFTED.swap(false, Ordering::Relaxed) && !PINNED.load(Ordering::Relaxed) {
+            // back to the normal band, just below the window now in front
+            wm::SetWindowPos(hwnd, wm::HWND_NOTOPMOST, 0, 0, 0, 0, FLOAT_POS);
+            let normal = !fg.is_null() && fg != hwnd && !own_process(fg) && wm::GetWindowLongPtrW(fg, wm::GWL_EXSTYLE) as u32 & wm::WS_EX_TOPMOST == 0;
+            if normal {
+                wm::SetWindowPos(hwnd, fg, 0, 0, 0, 0, FLOAT_POS);
+            }
+        }
+    }
+
+    unsafe extern "system" fn on_foreground(_: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+        let m = MAIN.load(Ordering::Relaxed) as HWND;
+        if !m.is_null() && wm::IsWindow(m) != 0 {
+            desk_check(m);
+        }
+    }
+
+    fn install_float() {
+        if HOOK.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        use windows_sys::Win32::UI::Accessibility::SetWinEventHook;
+        let h = unsafe {
+            SetWinEventHook(
+                wm::EVENT_SYSTEM_FOREGROUND,
+                wm::EVENT_SYSTEM_FOREGROUND,
+                std::ptr::null_mut(),
+                Some(on_foreground),
+                0,
+                0,
+                wm::WINEVENT_OUTOFCONTEXT | wm::WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        HOOK.store(h as isize, Ordering::Relaxed);
     }
 
     fn sub_of(hwnd: HWND) -> Option<Sub> {
@@ -200,6 +658,69 @@ mod imp {
             wm::WM_NCACTIVATE => return wm::CallWindowProcW(old, hwnd, msg, wp, -1),
             wm::WM_NCPAINT if sub.bare => return 0,
             wm::WM_ERASEBKGND => return 1,
+            // taskbar button (see above)
+            wm::WM_WINDOWPOSCHANGING if main && lp != 0 => {
+                let p = &*(lp as *const wm::WINDOWPOS);
+                if p.flags & wm::SWP_NOZORDER == 0 && wm::GetForegroundWindow() != hwnd && wm::IsWindowVisible(hwnd) != 0 {
+                    let iconic = wm::IsIconic(hwnd) != 0;
+                    let covered = !iconic && !on_screen(hwnd);
+                    if let Ok(mut g) = BEFORE_RAISE.lock() {
+                        *g = Some((std::time::Instant::now(), iconic, covered));
+                    }
+                }
+            }
+            wm::WM_ACTIVATE if main => {
+                let state = (wp & 0xFFFF) as u32;
+                let minimized = (wp >> 16) & 0xFFFF != 0;
+                if state == wm::WA_ACTIVE && !minimized && taskbar_toggle(hwnd, lp as HWND) {
+                    wm::PostMessageW(hwnd, WM_APP_MINIMIZE, 0, 0);
+                }
+            }
+            wm::WM_SHOWWINDOW if main && wp != 0 => quiet_for(600),
+            wm::WM_SIZE if main => {
+                let min = wp as u32 == wm::SIZE_MINIMIZED;
+                if WAS_ICONIC.swap(min, Ordering::Relaxed) && !min {
+                    // back from minimized
+                    quiet_for(600);
+                }
+                // the mini clock: a minimize we did not start, nor the pointer on its taskbar
+                // button, is undone (see above)
+                let ours = || take_min() || (on_taskbar_button() && !win_key());
+                if min && sub.bare && !ours() && may_unmin() {
+                    wm::PostMessageW(hwnd, WM_APP_UNMIN, 0, 0);
+                }
+            }
+            // the mini clock minimizes only from its taskbar button
+            wm::WM_SYSCOMMAND if main && sub.bare && (wp as u32 & 0xFFF0) == wm::SC_MINIMIZE => {
+                if !on_taskbar_button() || win_key() {
+                    return 0;
+                }
+                allow_min();
+            }
+            WM_APP_UNMIN if main => {
+                if sub.bare && wm::IsIconic(hwnd) != 0 {
+                    wm::ShowWindow(hwnd, wm::SW_SHOWNOACTIVATE);
+                }
+                desk_check(hwnd);
+                return 0;
+            }
+            wm::WM_TIMER if main && wp == DESK_TIMER => {
+                desk_check(hwnd);
+                return 0;
+            }
+            // no system menu, by key or mouse
+            wm::WM_SYSCOMMAND if (wp as u32 & 0xFFF0) == wm::SC_KEYMENU || (wp as u32 & 0xFFF0) == wm::SC_MOUSEMENU => return 0,
+            wm::WM_ENTERSIZEMOVE if main => drag_begin(hwnd),
+            wm::WM_EXITSIZEMOVE if main => SIZING_NOW.store(false, Ordering::Relaxed),
+            wm::WM_SIZING if main && lp != 0 => {
+                drag_step(wp as u32, &mut *(lp as *mut RECT));
+                return 1;
+            }
+            WM_APP_MINIMIZE if main => {
+                allow_min();
+                wm::ShowWindow(hwnd, wm::SW_MINIMIZE);
+                return 0;
+            }
             wm::WM_NCHITTEST if main => {
                 let (x, y) = lp_xy(lp);
                 let ht = edge_hit(hwnd as isize, x, y);
@@ -270,10 +791,19 @@ mod imp {
                 if bare {
                     set_nc_rendering(h, false);
                 }
+                // no minimize/restore animation on the mini clock (an undone minimize stays still)
+                let off: i32 = bare as i32;
+                DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED as u32, &off as *const _ as _, 4);
                 wm::SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE | wm::SWP_FRAMECHANGED);
             }
         }
     }
+
+    /// macOS only: release a closed window's layers.
+    pub fn forget_frame(_hwnd: isize) {}
+
+    /// macOS only: which Spaces the window shows on.
+    pub fn set_spaces(_hwnd: isize, _all: bool) {}
 
     /// The window is always-on-top right now.
     pub fn is_topmost(hwnd: isize) -> bool {
@@ -302,6 +832,18 @@ mod imp {
         }
     }
 
+    /// Seconds since the last keyboard or mouse input anywhere in the session.
+    pub fn idle_secs() -> u64 {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        if unsafe { GetLastInputInfo(&mut li) } == 0 {
+            return 0;
+        }
+        // dwTime is the low 32 bits of the tick count; wrapping subtraction handles rollover
+        let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } as u32;
+        (now.wrapping_sub(li.dwTime) / 1000) as u64
+    }
+
     /// Any mouse button held right now.
     pub fn mouse_down() -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -324,6 +866,7 @@ mod imp {
         *ON_MENU.lock().unwrap() = Some(Box::new(on_menu));
         MAIN.store(hwnd, Ordering::Relaxed);
         install_frame(hwnd, false);
+        install_float();
     }
 
     /// True when the user's UI language is Chinese.
@@ -355,6 +898,23 @@ mod imp {
             GetMonitorInfoW(m, &mut mi);
             let r = mi.rcWork;
             (r.left, r.top, r.right, r.bottom)
+        }
+    }
+
+    /// The monitor holding this point (or the nearest one).
+    pub fn monitor_at(x: i32, y: i32) -> super::Monitor {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        unsafe {
+            let m = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            GetMonitorInfoW(m, &mut mi);
+            let (mut dx, mut dy) = (96u32, 96u32);
+            if windows_sys::Win32::UI::HiDpi::GetDpiForMonitor(m, windows_sys::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI, &mut dx, &mut dy) < 0 {
+                dx = 96;
+            }
+            let (r, w) = (mi.rcMonitor, mi.rcWork);
+            super::Monitor { rect: (r.left, r.top, r.right, r.bottom), work: (w.left, w.top, w.right, w.bottom), scale: dx.max(48) as f64 / 96.0 }
         }
     }
 
@@ -557,6 +1117,20 @@ mod imp {
         unsafe { WaitForSingleObject(handle as HANDLE, INFINITE) == WAIT_OBJECT_0 }
     }
 
+    /// Started by an update: wait (up to `max`) until the instance that started us is gone.
+    pub fn wait_previous_exit(max: std::time::Duration) {
+        let name = wide("Local\\SlipTime.Show.v1");
+        let until = std::time::Instant::now() + max;
+        while std::time::Instant::now() < until {
+            let h = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+            if h.is_null() {
+                return;
+            }
+            unsafe { CloseHandle(h) };
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
     /// Gentle taskbar flash until the window is focused (does not steal focus).
     pub fn flash(hwnd: isize) {
         if hwnd == 0 {
@@ -572,6 +1146,72 @@ mod imp {
             };
             FlashWindowEx(&fi);
         }
+    }
+
+    /// Windows 11 keeps each tray icon's "show in the taskbar corner" choice under
+    /// HKCU\Control Panel\NotifyIconSettings\<id> (ExecutablePath, IsPromoted); the entry
+    /// appears a moment after the icon is added. Find ours and promote it. Blocks up to
+    /// ~10 s (call it off the UI thread). True once handled; Windows 10 (no such key: no
+    /// supported way) counts as handled too.
+    pub fn promote_tray() -> bool {
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let exe = exe.to_string_lossy().to_lowercase();
+        let parent = wide("Control Panel\\NotifyIconSettings");
+        for _ in 0..20 {
+            unsafe {
+                let mut root: HKEY = std::ptr::null_mut();
+                if RegOpenKeyExW(HKEY_CURRENT_USER, parent.as_ptr(), 0, KEY_READ, &mut root) != 0 {
+                    return true;
+                }
+                let mut found = None;
+                let mut i = 0;
+                loop {
+                    let mut name = [0u16; 64];
+                    let mut n = name.len() as u32;
+                    if RegEnumKeyExW(root, i, name.as_mut_ptr(), &mut n, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                        break;
+                    }
+                    i += 1;
+                    let mut k: HKEY = std::ptr::null_mut();
+                    if RegOpenKeyExW(root, name.as_ptr(), 0, KEY_READ | KEY_SET_VALUE, &mut k) != 0 {
+                        continue;
+                    }
+                    let mut buf = [0u16; 520];
+                    let mut len = (buf.len() * 2) as u32;
+                    let v = wide("ExecutablePath");
+                    let mut ty = 0u32;
+                    let ok = RegQueryValueExW(k, v.as_ptr(), std::ptr::null(), &mut ty, buf.as_mut_ptr() as _, &mut len) == 0 && ty == REG_SZ;
+                    let path = if ok { String::from_utf16_lossy(&buf[..(len as usize / 2)]).trim_end_matches('\0').to_lowercase() } else { String::new() };
+                    // paths under known folders are stored as "{folder-guid}\rest"
+                    let hit = !path.is_empty()
+                        && match path.strip_prefix('{').and_then(|p| p.split_once('}')) {
+                            Some((_, rest)) => exe.ends_with(rest),
+                            None => path == exe,
+                        };
+                    if hit {
+                        found = Some(k);
+                        break;
+                    }
+                    RegCloseKey(k);
+                }
+                RegCloseKey(root);
+                if let Some(k) = found {
+                    let v = wide("IsPromoted");
+                    let mut cur = 0u32;
+                    let mut len = 4u32;
+                    let mut ty = 0u32;
+                    let shown = RegQueryValueExW(k, v.as_ptr(), std::ptr::null(), &mut ty, &mut cur as *mut u32 as _, &mut len) == 0 && cur == 1;
+                    if !shown {
+                        let one = 1u32;
+                        RegSetValueExW(k, v.as_ptr(), 0, REG_DWORD, &one as *const u32 as _, 4);
+                    }
+                    RegCloseKey(k);
+                    return true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        false
     }
 
     const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -611,7 +1251,12 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "platform_mac.rs"]
+mod imp;
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[allow(dead_code)]
 mod imp {
     pub fn present(_h: isize, _w: usize, _hh: usize, _b: &[u32]) {}
     pub fn install_frame(_h: isize, _bare: bool) {}
@@ -630,6 +1275,16 @@ mod imp {
     pub fn work_area_at(_x: i32, _y: i32) -> (i32, i32, i32, i32) {
         (0, 0, 1920, 1080)
     }
+    pub fn monitor_at(_x: i32, _y: i32) -> super::Monitor {
+        super::Monitor { rect: (0, 0, 1920, 1080), work: (0, 0, 1920, 1080), scale: 1.0 }
+    }
+    pub fn taskbar_reset() {}
+    pub fn set_pinned(_on: bool) {}
+    pub fn lifted() -> bool {
+        false
+    }
+    pub fn set_spaces(_h: isize, _all: bool) {}
+    pub fn forget_frame(_h: isize) {}
     pub fn trim_memory() {}
     pub fn backdrop_luma(_h: isize) -> Option<f32> {
         None
@@ -646,7 +1301,17 @@ mod imp {
     pub fn mouse_down() -> bool {
         false
     }
+    pub fn idle_secs() -> u64 {
+        0
+    }
     pub fn install_hit_test(_h: isize, _f: impl Fn(i32, i32) + Send + 'static) {}
+    pub fn set_size_rules(_h: isize, _mini: bool, _pad: f32) {}
+    pub fn take_size_flip() -> Option<bool> {
+        None
+    }
+    pub fn live_sizing() -> bool {
+        false
+    }
     #[allow(dead_code)]
     pub fn memory_use() -> (usize, usize, usize) {
         (0, 0, 0)
@@ -669,6 +1334,10 @@ mod imp {
     pub fn wait_show(_h: isize) -> bool {
         std::thread::park();
         false
+    }
+    pub fn wait_previous_exit(_max: std::time::Duration) {}
+    pub fn promote_tray() -> bool {
+        true
     }
     pub fn flash(_h: isize) {}
     pub fn autostart_enabled() -> bool {

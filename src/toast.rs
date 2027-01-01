@@ -2,6 +2,7 @@
 //! fades in, stays ~3 s, fades out. Runs on its own thread with its own message loop.
 
 #[derive(Clone)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Toast {
     pub title: String,
     pub body: String,
@@ -9,8 +10,75 @@ pub struct Toast {
     pub dark: bool,
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn show(_t: Toast) {}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub fn init() {}
+
+#[cfg(target_os = "macos")]
+pub use mac::{init, show};
+
+/// macOS: a regular user notification (Notification Centre banner), shown even while the app
+/// is in front. Needs the app bundle (an identifier); run bare, it stays silent.
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::Toast;
+    use objc2::rc::Retained;
+    use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+    use objc2::{define_class, msg_send, AnyThread};
+    use objc2_foundation::{NSBundle, NSObject, NSString};
+    use objc2_user_notifications::{
+        UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationPresentationOptions, UNNotificationRequest,
+        UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    };
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "SlipTimeNotes"]
+        struct Notes;
+
+        unsafe impl NSObjectProtocol for Notes {}
+
+        unsafe impl UNUserNotificationCenterDelegate for Notes {
+            #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+            fn will_present(&self, _c: &UNUserNotificationCenter, _n: &UNNotification, done: &block2::DynBlock<dyn Fn(UNNotificationPresentationOptions)>) {
+                done.call((UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List,));
+            }
+        }
+    );
+
+    fn bundled() -> bool {
+        NSBundle::mainBundle().bundleIdentifier().is_some()
+    }
+
+    /// Ask for permission once and take over foreground presentation.
+    pub fn init() {
+        if !bundled() {
+            return;
+        }
+        let c = UNUserNotificationCenter::currentNotificationCenter();
+        let d: Retained<Notes> = unsafe { msg_send![Notes::alloc(), init] };
+        c.setDelegate(Some(ProtocolObject::from_ref(&*d)));
+        // the centre holds its delegate weakly
+        std::mem::forget(d);
+        let done = block2::RcBlock::new(|_ok: objc2::runtime::Bool, _e: *mut objc2_foundation::NSError| {});
+        c.requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert, &done);
+    }
+
+    pub fn show(t: Toast) {
+        if !bundled() {
+            return;
+        }
+        let content = UNMutableNotificationContent::new();
+        content.setTitle(&NSString::from_str(&t.title));
+        content.setBody(&NSString::from_str(&t.body));
+        let id = NSString::from_str(&format!("sliptime-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())));
+        let req = UNNotificationRequest::requestWithIdentifier_content_trigger(&id, &content, None);
+        UNUserNotificationCenter::currentNotificationCenter().addNotificationRequest_withCompletionHandler(&req, None);
+    }
+}
 
 #[cfg(windows)]
 pub fn show(t: Toast) {

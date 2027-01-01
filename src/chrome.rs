@@ -1,6 +1,8 @@
 //! Window chrome drawn by us: title bar and the compact "mini clock" view.
 
 use crate::glass;
+use crate::halo;
+use crate::nudge;
 use crate::i18n::{self, en, t};
 use crate::theme::{self, Pal};
 use crate::timer::{fmt_dur, fmt_hm, next_at, Countdown};
@@ -22,29 +24,51 @@ pub const ZOOM_STEP: f32 = 0.05;
 pub const BREAK_MIN: u32 = 15;
 
 /// Content zoom for a full window of `logical` size: the largest step at which the base page
-/// still fits, 1 .. MAX_ZOOM. The mini clock (and the squeezed sizes) stay at 1.
+/// still fits, 1 .. MAX_ZOOM.
 pub fn content_zoom(logical: Vec2) -> f32 {
-    if logical.y < 560.0 || logical.x < 330.0 {
-        return 1.0;
-    }
     let fit = (logical.x / CONTENT_SIZE.x).min((logical.y - TITLE_H) / CONTENT_SIZE.y);
     ((fit / ZOOM_STEP + 1e-3).floor() * ZOOM_STEP).clamp(1.0, MAX_ZOOM)
 }
-/// mini clock window, shadow margin included (the body is 166 × 68)
-pub const MINI_SIZE: Vec2 = Vec2::new(166.0 + 2.0 * SHADOW_PAD, 68.0 + 2.0 * SHADOW_PAD);
+pub use crate::sizing::BIG_MIN;
+
+/// A window of this logical size is big enough for the full window.
+pub fn big_sized(logical: Vec2) -> bool {
+    logical.x >= BIG_MIN.x && logical.y >= BIG_MIN.y
+}
+
 /// transparent margin around the mini clock for its own soft shadow (logical px)
 pub const SHADOW_PAD: f32 = 14.0;
-/// resize band along the window edge (logical px); wider in click-through mode, where it is
-/// the only part of the window that still catches the mouse
-pub const BAND: f32 = 9.0;
+/// resize band along the window edge (logical px)
 pub const EDGE: f32 = 6.0;
 /// corners are grabbed from further along each side
 pub const CORNER: f32 = 14.0;
+/// click-through mode: square zone in each corner of the mini clock that still catches the
+/// mouse (right-click = menu, left-drag = resize); everything else passes through
+pub const HOT_CORNER: f32 = 16.0;
 /// full window, standard style: share of the Mica colour that shows through; the rest is
 /// covered with the neutral window tone
 pub const DEFAULT_TINT: f32 = 0.6;
 pub const MINI_MIN_OPACITY: f32 = 0.05;
+/// Text alpha at opacity 0 (linear to 1.0 at full opacity).
+const TEXT_A0: f32 = 0.45;
+/// Subline font size as a share of the body height.
+const SUB_K: f32 = 0.17;
+/// Alpha of the lines under the digits at opacity 0: they fade far more slowly than the digits.
+const SUB_A0: f32 = 0.8;
+/// Font of the lines under the digits.
+fn sub_font(size: f32) -> egui::FontId {
+    theme::medium(size)
+}
+/// Body height from which the bedtime line joins a running countdown.
+const NIGHT_MIN_H: f32 = 110.0;
+/// Edge strength ramps in below this opacity, full at EDGE_O1.
+const EDGE_O0: f32 = 0.8;
+const EDGE_O1: f32 = 0.1;
+/// Halo colour around light digits (white around dark ones).
+const EDGE_DARK: (u8, u8, u8) = (16, 18, 24);
 pub const BIG_MIN_OPACITY: f32 = 0.4;
+/// Digit halo alpha at the height of a nudge breath.
+const GLOW_HALO_A: f32 = 0.9;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Glyph {
@@ -159,9 +183,10 @@ impl View {
         }
     }
 
-    /// `compact`: the current mode. Each mode keeps its own place and size; the shell restores it.
-    pub fn toggle_mini(&mut self, ctx: &egui::Context, compact: bool) {
-        self.switch_to = Some(!compact);
+    /// Ask the shell for the other mode. Each mode keeps its own place and size; the shell
+    /// restores it and owns the mode (`compact`).
+    pub fn toggle_mini(&mut self, ctx: &egui::Context) {
+        self.switch_to = Some(!self.compact);
         ctx.request_repaint();
     }
 
@@ -178,7 +203,7 @@ impl View {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
         if drag.double_clicked() {
-            self.toggle_mini(&ctx, false);
+            self.toggle_mini(&ctx);
         }
         // the page below may be zoomed; the bar keeps its real size (k undoes the zoom)
         let k = tb.height() / TITLE_H;
@@ -204,7 +229,7 @@ impl View {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         }
         if cap_button(ui, &pal, shrink, Glyph::Shrink, false, 1.0, k) {
-            self.toggle_mini(&ctx, false);
+            self.toggle_mini(&ctx);
         }
         if cap_button(ui, &pal, pin, Glyph::Pin, self.pinned, 1.0, k) {
             let on = !self.pinned;
@@ -213,6 +238,19 @@ impl View {
     }
 
     /// The small view: one big number fitted edge to edge, one quiet line under it when there is room.
+    /// Break nudge pulse now as (body, glow) strengths, both 0 when none; keeps frames coming
+    /// while it runs.
+    fn pulse_amount(&mut self, ctx: &egui::Context) -> (f32, f32) {
+        let Some(t0) = self.pulse else { return (0.0, 0.0) };
+        let phase = t0.elapsed().as_secs_f32() / nudge::PULSE_SECS;
+        if phase >= 1.0 {
+            self.pulse = None;
+            return (0.0, 0.0);
+        }
+        ctx.request_repaint();
+        (nudge::pulse(phase), nudge::glow(phase))
+    }
+
     pub fn compact_ui(&mut self, ui: &mut Ui, r: Rect) {
         let pal = self.pal;
         let ctx = ui.ctx().clone();
@@ -220,18 +258,30 @@ impl View {
         let o = self.opacity.clamp(MINI_MIN_OPACITY, 1.0);
         // click-through + cursor over the body: get out of the way so what is underneath shows
         let ghost = ctx.animate_bool_with_time(Id::new("ghost"), self.ghost, 0.18);
+        // strength of the halo outside the glyphs: none on an opaque clock, full when faint
+        let edge_s = ((EDGE_O0 - o) / (EDGE_O0 - EDGE_O1)).clamp(0.0, 1.0) * (1.0 - ghost);
+        // break nudge: the body goes fully opaque with no ghost dim while an accent glow
+        // breathes around it, then everything settles back
+        let (pl, glow) = self.pulse_amount(&ctx);
+        let edge_a = ((EDGE_O0 - o) / (EDGE_O0 - EDGE_O1)).clamp(0.0, 1.0) * (1.0 - ghost * (1.0 - pl));
+        let ghost = ghost * (1.0 - pl);
+        let o = o + (1.0 - o) * pl;
         // the background may all but vanish; the digits keep a readable floor
         let bg_a = o * (1.0 - 0.9 * ghost);
-        // below ~15 % the digits get an edge so they stay legible on any wallpaper
-        let halo = ((0.15 - o) / 0.08).clamp(0.0, 1.0) * (1.0 - ghost);
-        let text_a = (0.45 + 0.55 * o).max(0.5 + 0.3 * halo) * (1.0 - 0.78 * ghost);
+        // text fades linearly with opacity, less steeply than the background, monotonic down to
+        // the minimum; the lines under the digits fade more gently still
+        let text_a = (TEXT_A0 + (1.0 - TEXT_A0) * o) * (1.0 - 0.78 * ghost);
+        let sub_a = (SUB_A0 + (1.0 - SUB_A0) * o) * (1.0 - 0.78 * ghost);
 
         // our own soft shadow, all the way round and a little deeper below, in a transparent
         // margin; gone entirely when switched off (the window then is just the clock)
         let r = if self.shadow { r.shrink(SHADOW_PAD) } else { r };
-        let sh = if self.shadow { ((o - 0.3) / 0.3).clamp(0.0, 1.0) * (1.0 - ghost) } else { 0.0 };
+        let sh = if self.shadow { ((o - 0.3) / 0.3).clamp(0.0, 1.0) * (1.0 - ghost) * (1.0 - glow) } else { 0.0 };
         if sh > 0.0 {
             mini_shadow(ui.painter(), r, pal.dark, sh);
+        }
+        if glow > 0.0 {
+            accent_glow(ui.painter(), r, pal.accent, pal.dark, glow, self.shadow);
         }
         let bg = ui.interact(r, Id::new("compact-bg"), Sense::click_and_drag());
         // the clock is glass too: light follows the pointer, a press gives a little
@@ -256,13 +306,17 @@ impl View {
                 }
                 p.rect_stroke(br.shrink(0.5), rad as u8, Stroke::new(1.0, pal.card_stroke.gamma_multiply(bg_a)), egui::StrokeKind::Inside);
             }
+            if glow > 0.0 {
+                p.set_opacity(1.0);
+                p.rect_stroke(br, rad as u8, Stroke::new(2.0, pal.accent.gamma_multiply(glow)), egui::StrokeKind::Inside);
+            }
         }
 
         if bg.drag_started_by(egui::PointerButton::Primary) && ui.input(|i| i.pointer.primary_down()) {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
         if bg.double_clicked() {
-            self.toggle_mini(&ctx, true);
+            self.toggle_mini(&ctx);
         }
         if bg.secondary_clicked() {
             self.context_menu = true;
@@ -330,7 +384,9 @@ impl View {
                         Countdown::Paused { left, total } => Countdown::Running { end: now + left, total },
                         _ => Countdown::Idle,
                     };
-                    if next == Countdown::Idle {
+                    if done {
+                        self.dismiss_done();
+                    } else if next == Countdown::Idle {
                         self.start(next, None);
                     } else {
                         self.set_countdown(next);
@@ -383,59 +439,69 @@ impl View {
         let w100 = widgets::digits_width(ui, &main, theme::light(100.0));
         // Noto's digits are ~0.72 em tall and sit ~0.06 em below the line-box centre
         let two_lines = r.height() >= 58.0;
-        let small = theme::quant((r.height() * 0.16).clamp(9.5, 13.0), ctx.pixels_per_point(), 1.0);
-        let gap = if two_lines { small * 1.5 } else { 0.0 };
-        let pad = (r.height() * 0.12).clamp(3.0, 10.0);
-        let avail_h = (r.height() - gap - pad * 2.0).max(8.0);
-        let big = theme::quant(((r.width() - 12.0) * 100.0 / w100).min(avail_h / 0.74).clamp(10.0, 220.0), ctx.pixels_per_point(), 2.0);
-        let mut block = big * 0.74 + gap;
-        // third line only in room the digits leave unused (a window taller than the number
-        // needs) and only when it fits the width: it never shrinks the clock
         let ppp = ctx.pixels_per_point();
+        let side = (r.width() * 0.07).clamp(6.0, 40.0);
+        // the line under the number scales with the clock; narrowed to fit the width
+        let mut small = (r.height() * SUB_K).clamp(10.0, 52.0);
+        let sw = p.layout_no_wrap(sub.clone(), sub_font(100.0), Color32::WHITE).size().x;
+        if sw > 0.0 {
+            small = small.min((r.width() - 2.0 * side) * 100.0 / sw);
+        }
+        let small = theme::quant(small.max(10.0), ppp, 1.0);
+        let gap = if two_lines { small * 1.25 } else { 0.0 };
+        let pad = (r.height() * 0.1).clamp(3.0, 26.0);
+        // third line (bedtime during a countdown): room is taken from the digits once the
+        // clock is tall enough, and only when it fits the width
         let tiny = theme::quant(small * 0.84, ppp, 1.0).min(small - 1.0 / ppp).max(8.0);
         let night = night.filter(|line| {
-            let spare = r.height() - pad * 2.0 - block;
-            let w = p.layout_no_wrap(line.clone(), theme::regular(tiny), Color32::WHITE).size().x;
-            two_lines && spare >= tiny * 1.7 && w <= r.width() - 16.0
+            let w = p.layout_no_wrap(line.clone(), sub_font(tiny), Color32::WHITE).size().x;
+            two_lines && r.height() >= NIGHT_MIN_H && w <= r.width() - 2.0 * side
         });
+        let night_h = if night.is_some() { tiny * 1.3 } else { 0.0 };
+        let avail_h = (r.height() - gap - night_h - pad * 2.0).max(8.0);
+        let big = theme::quant(((r.width() - 2.0 * side) * 100.0 / w100).min(avail_h / 0.74).clamp(10.0, 300.0), ppp, 2.0);
+        let block = big * 0.74 + gap + night_h;
         if night.is_some() {
-            block += tiny * 1.45;
             ctx.request_repaint_after(Duration::from_secs(30));
         }
         let top = r.center().y - block * 0.5;
         let main_y = top + big * 0.37 - big * 0.06;
-        // faint clock: a thin bevel on one side of the strokes, not a ring around them.
-        // Light digits catch a lemon-tinted edge above-left, dark digits a white edge below.
-        let (edge, dir) = if pal.dark {
-            (Color32::from_rgb(255, 236, 110), Vec2::new(-0.55, -0.85))
-        } else {
-            (Color32::WHITE, Vec2::new(0.25, 1.0))
-        };
-        if halo > 0.0 {
-            // one faint copy nudged under the digits: only a hairline sliver shows past the strokes
-            let d = (big / 60.0).clamp(0.6, 1.1);
-            let a = if pal.dark { 0.42 } else { 0.7 };
-            widgets::digits(ui, Pos2::new(r.center().x, main_y) + dir * d, &main, theme::light(big), edge.gamma_multiply((a * halo / text_a.max(0.1)).min(1.0)));
+        // Readable digits on any backdrop: a soft halo drawn only outside the glyphs (halo.rs), so
+        // the translucent fill shows the backdrop, never the halo, through it. The halo is not
+        // under the text opacity; its alpha follows edge_a. The lines below stay plain.
+        let center = Pos2::new(r.center().x, main_y);
+        if edge_a > 0.0 || glow > 0.0 {
+            let mut pe = p.clone();
+            pe.set_opacity(1.0);
+            // the nudge tints the halo towards the accent and lifts it at each breath
+            let (r, g, b) = if pal.dark { EDGE_DARK } else { (255, 255, 255) };
+            let (r, g, b) = (lerp_u8(r, pal.accent.r(), glow), lerp_u8(g, pal.accent.g(), glow), lerp_u8(b, pal.accent.b(), glow));
+            let a = (if pal.dark { 0.9 } else { 1.0 } * edge_a).max(GLOW_HALO_A * glow);
+            // dilate 0.8 px, blur widening as the clock fades; 1/4 px steps limit mask rebuilds
+            let q = |v: f32| (v * ppp * 4.0).round() / 4.0;
+            let e = halo::Edge { radius: q(0.8), blur: q(2.0 + 2.0 * edge_s) };
+            let col = Color32::from_rgba_unmultiplied(r, g, b, (a * 255.0).round() as u8);
+            halo::paint(&pe, 0, &widgets::digit_parts(ui, center, &main, theme::light(big)), e, col);
         }
-        widgets::digits(ui, Pos2::new(r.center().x, main_y), &main, theme::light(big), main_col);
+        widgets::digits(ui, center, &main, theme::light(big), main_col);
         if two_lines {
-            let at = Pos2::new(r.center().x, top + big * 0.74 + small * 0.85);
-            if halo > 0.0 {
-                p.text(at + dir * 0.6, Align2::CENTER_CENTER, &sub, theme::regular(small), edge.gamma_multiply((0.3 * halo / text_a).min(1.0)));
-            }
-            p.text(at, Align2::CENTER_CENTER, sub, theme::regular(small), sub_col);
+            let mut p = p.clone();
+            p.set_opacity(sub_a);
+            let at = Pos2::new(r.center().x, top + big * 0.74 + small * 0.75);
+            p.text(at, Align2::CENTER_CENTER, sub, sub_font(small), sub_col);
             if let Some(line) = night {
-                let at = at + Vec2::new(0.0, small * 0.6 + tiny * 0.95);
-                p.text(at, Align2::CENTER_CENTER, line, theme::regular(tiny), pal.text3.gamma_multiply(0.82));
+                let at = at + Vec2::new(0.0, small * 0.55 + tiny * 0.85);
+                p.text(at, Align2::CENTER_CENTER, line, sub_font(tiny), pal.text3.gamma_multiply(0.82));
             }
         }
         if let Some((frac, resting)) = progress {
-            let y = r.bottom() - 2.5;
+            let th = (r.height() * 0.009).clamp(1.5, 3.0);
+            let y = r.bottom() - 1.0 - th;
             let (x0, x1) = (r.left() + 8.0, r.right() - 8.0);
-            p.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(1.5, pal.track));
+            p.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(th, pal.track));
             let xe = x0 + (x1 - x0) * frac;
             let col = if resting { pal.rest } else { pal.accent };
-            p.line_segment([Pos2::new(x0, y), Pos2::new(xe, y)], Stroke::new(1.5, col));
+            p.line_segment([Pos2::new(x0, y), Pos2::new(xe, y)], Stroke::new(th, col));
         }
 
         // brief opacity read-out while scrolling
@@ -462,7 +528,7 @@ impl View {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             if cap_button(ui, &pal, expand, Glyph::Expand, false, hover, 1.0) {
-                self.toggle_mini(&ctx, true);
+                self.toggle_mini(&ctx);
             }
             if cap_button(ui, &pal, pin, Glyph::Pin, self.pinned, hover, 1.0) {
                 let on = !self.pinned;
@@ -480,6 +546,23 @@ pub fn mini_shadow(p: &egui::Painter, r: Rect, dark: bool, k: f32) {
         let shadow = egui::epaint::Shadow { offset: [0, dy], blur, spread: 0, color: Color32::from_black_alpha((a * k) as u8) };
         p.add(shadow.as_shape(r, 8));
     }
+}
+
+/// Break nudge glow in the accent colour around the mini clock body `r`: soft rings fading
+/// outwards through the shadow margin (`outside`), or inwards from the edge when there is none.
+pub fn accent_glow(p: &egui::Painter, r: Rect, accent: Color32, dark: bool, k: f32, outside: bool) {
+    let peak = if dark { 0.9 } else { 0.75 } * k;
+    let steps = if outside { SHADOW_PAD as i32 - 1 } else { 7 };
+    for i in 0..steps {
+        let d = i as f32 + 0.5;
+        let a = peak * (-d / if outside { 5.0 } else { 2.5 }).exp();
+        let (rr, rad) = if outside { (r.expand(d), 8.0 + d) } else { (r.shrink(d), (8.0 - d).max(0.0)) };
+        p.rect_stroke(rr, rad.round() as u8, Stroke::new(1.0, accent.gamma_multiply(a)), egui::StrokeKind::Middle);
+    }
+}
+
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    (a as f32 + (b as f32 - a as f32) * t.clamp(0.0, 1.0)).round() as u8
 }
 
 fn t_(zh: &'static str, en_s: &'static str) -> String {

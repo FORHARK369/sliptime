@@ -66,7 +66,7 @@ pub struct View {
     pub opacity_shown: f64,
     pub passthrough: bool,
     pub context_menu: bool,
-    /// set by draw(): whether the compact layout was used this frame
+    /// mini clock mode; written only by the shell (App::switch_mode), the one source of truth
     pub compact: bool,
     /// click-through: cursor on the catch band / over the body
     pub edge_hot: bool,
@@ -76,6 +76,10 @@ pub struct View {
     pub typed_at: f64,
     /// content scale of the full window (egui zoom factor, set by the shell)
     pub zoom: f32,
+    /// break nudge on/off
+    pub nudge: bool,
+    /// break nudge pulse on the mini clock: when it started
+    pub pulse: Option<Instant>,
 }
 
 impl View {
@@ -103,6 +107,23 @@ impl View {
         cv.notify_all();
     }
 
+    /// Leave a finished countdown's "done" face for idle (see timer::Shared::dismiss).
+    pub fn dismiss_done(&mut self) {
+        let (lock, cv) = &*self.h;
+        lock.lock().unwrap().dismiss();
+        cv.notify_all();
+        self.pull_reset();
+    }
+
+    /// A finished timer went back to idle: its length returns to the picker.
+    pub fn pull_reset(&mut self) {
+        let Some(d) = self.h.0.lock().unwrap().reset_to.take() else { return };
+        let s = d.as_secs() as usize;
+        if s > 0 {
+            self.cd = [(s / 3600).min(23), s / 60 % 60, s % 60];
+        }
+    }
+
     /// A plain countdown marked as a break.
     pub fn start_break(&self, total: Duration) {
         let (lock, cv) = &*self.h;
@@ -120,7 +141,13 @@ impl View {
     }
 
     pub fn start_cycle(&self) {
-        let cfg = self.cycle_cfg;
+        self.start_cycle_with(self.cycle_cfg.focus);
+    }
+
+    /// A focus cycle whose focus phases last `focus` minutes this time (the saved cycle
+    /// settings stay as they are).
+    pub fn start_cycle_with(&self, focus: u32) {
+        let cfg = timer::CycleCfg { focus: focus.max(1), ..self.cycle_cfg };
         let total = Duration::from_secs(cfg.focus as u64 * 60);
         self.start(
             Countdown::Running { end: Instant::now() + total, total },
@@ -146,11 +173,12 @@ impl View {
 
     /// Draws the whole window. Returns the window title it wants.
     pub fn draw(&mut self, ui: &mut Ui) -> String {
+        self.pull_reset();
         let pal = self.pal;
         let full = ui.max_rect();
-        // layout points are zoomed in the full window; the mode is decided on real size
+        // layout points are zoomed in the full window; the mode itself belongs to the shell
         let z = self.zoom.max(1.0);
-        let compact = full.height() * z < 560.0 || full.width() * z < 330.0;
+        let compact = self.compact;
         if ui.input(|i| i.pointer.secondary_clicked()) {
             self.context_menu = true;
         }
@@ -172,14 +200,16 @@ impl View {
             crate::glass::fill_vgrad(ui.painter(), &pts, t, b);
         }
 
-        self.compact = compact;
         if compact {
             self.compact_ui(ui, full);
             self.edge_overlay(ui, full);
             self.sync_shared();
             return self.window_title();
         }
-        self.full_size = full.size() * z;
+        // a switch on its way may still show the old size for a frame
+        if crate::chrome::big_sized(full.size() * z) {
+            self.full_size = full.size() * z;
+        }
         // empty space drags the window, like a title bar (controls drawn later sit on top)
         let bg = ui.interact(full, egui::Id::new("bg-drag"), egui::Sense::click_and_drag());
         if bg.drag_started_by(egui::PointerButton::Primary) && ui.input(|i| i.pointer.primary_down()) {
@@ -208,24 +238,27 @@ impl View {
             _ => self.sleep_ui(ui, body),
         }
         self.sync_shared();
-        self.edge_overlay(ui, ui.max_rect());
         self.window_title()
     }
 
-    /// Click-through mode: the band that still catches the mouse firms up a little under the cursor,
-    /// just enough to read as "something you can grab".
+    /// Click-through mode (mini clock only): the corners that still catch the mouse show small
+    /// brackets while the cursor is on one, just enough to read as "something you can grab".
     fn edge_overlay(&self, ui: &mut Ui, r: Rect) {
         let k = ui.ctx().animate_bool_with_time(egui::Id::new("edge-hot"), self.passthrough && self.edge_hot, 0.15);
         if k <= 0.0 {
             return;
         }
+        let r = if self.shadow { r.shrink(crate::chrome::SHADOW_PAD) } else { r };
+        let c = crate::chrome::HOT_CORNER.min(r.width() / 3.0).min(r.height() / 3.0);
+        let col = if self.pal.dark { Color32::from_white_alpha((110.0 * k) as u8) } else { Color32::from_black_alpha((90.0 * k) as u8) };
+        let s = egui::Stroke::new(2.0, col);
         let p = ui.painter();
-        let k = 1.0 / self.zoom.max(1.0);
-        let w = crate::chrome::BAND * k;
-        let tint = if self.pal.dark { Color32::from_white_alpha((16.0 * k) as u8) } else { Color32::from_black_alpha((12.0 * k) as u8) };
-        p.rect_stroke(r.shrink(w * 0.5), (8.0 * k) as u8, egui::Stroke::new(w, tint), egui::StrokeKind::Middle);
-        let line = if self.pal.dark { Color32::from_white_alpha((40.0 * k) as u8) } else { Color32::from_black_alpha((34.0 * k) as u8) };
-        p.rect_stroke(r.shrink(0.5 * k), (8.0 * k) as u8, egui::Stroke::new(k, line), egui::StrokeKind::Inside);
+        let i = 1.5;
+        for (x, y, dx, dy) in [(r.left() + i, r.top() + i, 1.0, 1.0), (r.right() - i, r.top() + i, -1.0, 1.0), (r.left() + i, r.bottom() - i, 1.0, -1.0), (r.right() - i, r.bottom() - i, -1.0, -1.0)] {
+            let o = Pos2::new(x, y);
+            p.line_segment([o, Pos2::new(x + dx * c, y)], s);
+            p.line_segment([o, Pos2::new(x, y + dy * c)], s);
+        }
     }
 
     /// Typing digits on the idle countdown sets minutes directly (90 -> 1:30:00).
@@ -392,7 +425,11 @@ impl View {
 
                 let reset = at(ui, left_b, |ui| widgets::round_button(ui, &pal, "reset", Icon::Reset, 48.0, false, true));
                 if reset.clicked() || esc {
-                    self.start(Countdown::Idle, None);
+                    if done {
+                        self.dismiss_done();
+                    } else {
+                        self.start(Countdown::Idle, None);
+                    }
                 }
                 let icon = if running { Icon::Pause } else { Icon::Play };
                 let main_r = at(ui, main, |ui| widgets::round_button(ui, &pal, "main", icon, 68.0, true, true));
@@ -416,6 +453,11 @@ impl View {
                         };
                         self.set_countdown(next);
                     }
+                }
+
+                // any other click leaves the finished face
+                if done && matches!(self.countdown(), Countdown::Done { .. }) && ui.input(|i| i.pointer.any_click()) {
+                    self.dismiss_done();
                 }
 
                 // smooth while you look at it, one frame a second otherwise
@@ -632,34 +674,52 @@ impl View {
             (hm_text(until_m), t("后入睡", "until bed"), pal.text)
         };
         let big_w = p.layout_no_wrap(big.clone(), theme::medium(22.0), pal.text).size().x;
+        let small_w = p.layout_no_wrap(small.to_string(), theme::regular(13.0), pal.text3).size().x;
+        // without the timeline the answer shares this line; a narrow card drops the label first
+        let ppp = ui.ctx().pixels_per_point();
+        let ans_f = theme::medium(theme::quant(24.0, ppp, 1.0));
+        let ans = if s.anchor == Anchor::Wake { fmt_hm(s.bed()) } else { fmt_hm(s.wake()) };
+        let ans_w = if timeline { 0.0 } else { p.layout_no_wrap(ans.clone(), ans_f.clone(), pal.accent).size().x + 16.0 };
+        let label = 18.0 + big_w + 6.0 + small_w + ans_w + 18.0 <= srect.width();
         if late {
-            let sw = p.layout_no_wrap(small.to_string(), theme::regular(13.0), pal.text3).size().x;
-            p.text(Pos2::new(srect.left() + 18.0, srect.top() + 30.0), Align2::LEFT_CENTER, small, theme::regular(13.0), pal.text3);
-            p.text(Pos2::new(srect.left() + 24.0 + sw, srect.top() + 28.0), Align2::LEFT_CENTER, big, theme::medium(22.0), big_c);
+            let sw = if label { small_w + 6.0 } else { 0.0 };
+            if label {
+                p.text(Pos2::new(srect.left() + 18.0, srect.top() + 30.0), Align2::LEFT_CENTER, small, theme::regular(13.0), pal.text3);
+            }
+            p.text(Pos2::new(srect.left() + 18.0 + sw, srect.top() + 28.0), Align2::LEFT_CENTER, big, theme::medium(22.0), big_c);
         } else {
             p.text(Pos2::new(srect.left() + 18.0, srect.top() + 28.0), Align2::LEFT_CENTER, big, theme::medium(22.0), big_c);
-            p.text(Pos2::new(srect.left() + 24.0 + big_w, srect.top() + 30.0), Align2::LEFT_CENTER, small, theme::regular(13.0), pal.text3);
+            if label {
+                p.text(Pos2::new(srect.left() + 24.0 + big_w, srect.top() + 30.0), Align2::LEFT_CENTER, small, theme::regular(13.0), pal.text3);
+            }
+        }
+        if !timeline {
+            p.text(Pos2::new(srect.right() - 18.0, srect.top() + 28.0), Align2::RIGHT_CENTER, ans, ans_f, pal.accent);
         }
 
-        // timeline
-        let ly = srect.bottom() - 34.0;
+        // the answer (the end that follows from the wheels) is the main figure: larger, in accent
+        let key_f = theme::medium(theme::quant(30.0, ppp, 1.0));
+        let other_f = theme::medium(theme::quant(19.0, ppp, 1.0));
+        let (bed_s, wake_s) = (fmt_hm(s.bed()), fmt_hm(s.wake()));
+        let bed_key = s.anchor == Anchor::Wake;
         if timeline {
-        let lx0 = srect.left() + 18.0;
-        let lx1 = srect.right() - 18.0;
-        let bed_s = fmt_hm(s.bed());
-        let wake_s = fmt_hm(s.wake());
-        let (bed_c, wake_c) = if s.anchor == Anchor::Bed { (pal.text, pal.accent) } else { (pal.accent, pal.text) };
-        p.text(Pos2::new(lx0, ly), Align2::LEFT_CENTER, &bed_s, theme::medium(18.0), bed_c);
-        p.text(Pos2::new(lx1, ly), Align2::RIGHT_CENTER, &wake_s, theme::medium(18.0), wake_c);
-        let tw = p.layout_no_wrap(bed_s, theme::medium(18.0), pal.text).size().x;
-        let a = Pos2::new(lx0 + tw + 14.0, ly);
-        let b = Pos2::new(lx1 - tw - 14.0, ly);
-        p.line_segment([a, b], egui::Stroke::new(1.5, pal.track));
-        p.circle_filled(a, 3.0, pal.text2);
-        p.circle_filled(b, 3.0, pal.accent);
-        p.text(Pos2::new((a.x + b.x) * 0.5, ly - 12.0), Align2::CENTER_CENTER, hm_text(s.dur as i64), theme::regular(12.0), pal.text3);
-        p.text(Pos2::new(lx0, ly + 18.0), Align2::LEFT_CENTER, t("入睡", "bed"), theme::regular(11.0), pal.text3);
-        p.text(Pos2::new(lx1, ly + 18.0), Align2::RIGHT_CENTER, t("起床", "wake"), theme::regular(11.0), pal.text3);
+            let ly = srect.bottom() - 36.0;
+            let lx0 = srect.left() + 18.0;
+            let lx1 = srect.right() - 18.0;
+            let (bed_f, bed_c) = if bed_key { (key_f.clone(), pal.accent) } else { (other_f.clone(), pal.text) };
+            let (wake_f, wake_c) = if bed_key { (other_f.clone(), pal.text) } else { (key_f.clone(), pal.accent) };
+            let bw = p.layout_no_wrap(bed_s.clone(), bed_f.clone(), bed_c).size().x;
+            let ww_ = p.layout_no_wrap(wake_s.clone(), wake_f.clone(), wake_c).size().x;
+            p.text(Pos2::new(lx0, ly), Align2::LEFT_CENTER, &bed_s, bed_f, bed_c);
+            p.text(Pos2::new(lx1, ly), Align2::RIGHT_CENTER, &wake_s, wake_f, wake_c);
+            let a = Pos2::new(lx0 + bw + 12.0, ly);
+            let b = Pos2::new(lx1 - ww_ - 12.0, ly);
+            p.line_segment([a, b], egui::Stroke::new(1.5, pal.track));
+            p.circle_filled(a, 3.0, if bed_key { pal.accent } else { pal.text2 });
+            p.circle_filled(b, 3.0, if bed_key { pal.text2 } else { pal.accent });
+            p.text(Pos2::new((a.x + b.x) * 0.5, ly - 12.0), Align2::CENTER_CENTER, hm_text(s.dur as i64), theme::regular(12.0), pal.text3);
+            p.text(Pos2::new(lx0, ly + 23.0), Align2::LEFT_CENTER, t("入睡", "bed"), theme::regular(11.0), pal.text3);
+            p.text(Pos2::new(lx1, ly + 23.0), Align2::RIGHT_CENTER, t("起床", "wake"), theme::regular(11.0), pal.text3);
         }
 
         // reminder
@@ -683,6 +743,46 @@ impl View {
                 }
             });
         });
+
+        // wheel over the page's blank parts flips 几点睡 / 几点起 (the wheels keep their own)
+        let busy = [rh, rm, rdh, rdm];
+        let over = ui.ctx().pointer_hover_pos().filter(|p| body.contains(*p) && !busy.iter().any(|r| r.contains(*p)));
+        if over.is_some() {
+            let now_t = ui.input(|i| i.time);
+            let id = egui::Id::new("anchor-wheel");
+            let (mut acc, last) = ui.ctx().data(|d| d.get_temp::<(f32, f64)>(id)).unwrap_or((0.0, -10.0));
+            let mut dir = 0;
+            ui.input(|i| {
+                for e in &i.events {
+                    if let egui::Event::MouseWheel { unit, delta, .. } = e {
+                        match unit {
+                            egui::MouseWheelUnit::Point => acc += delta.y,
+                            _ => acc += delta.y.signum() * 40.0,
+                        }
+                    }
+                }
+            });
+            if acc.abs() >= 40.0 {
+                if now_t - last > 0.3 {
+                    dir = if acc > 0.0 { -1 } else { 1 };
+                }
+                acc = 0.0;
+            }
+            let want = match (dir, s.anchor) {
+                (-1, Anchor::Wake) => Some(Anchor::Bed),
+                (1, Anchor::Bed) => Some(Anchor::Wake),
+                _ => None,
+            };
+            let mut stamp = last;
+            if let Some(a) = want {
+                let (bed, wake) = (s.bed(), s.wake());
+                s.anchor = a;
+                s.time = if a == Anchor::Bed { bed } else { wake };
+                stamp = now_t;
+                ui.ctx().request_repaint();
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(id, (acc, stamp)));
+        }
 
         self.sleep = s;
         // the "until bed" line counts down

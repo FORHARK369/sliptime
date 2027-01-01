@@ -77,5 +77,20 @@ fn os_play(wav: &[u8]) {
     }
 }
 
-#[cfg(not(windows))]
+/// NSSound straight from the in-memory WAV; kept alive until it has played out.
+#[cfg(target_os = "macos")]
+fn os_play(wav: &[u8]) {
+    use objc2::AnyThread;
+    use objc2_app_kit::NSSound;
+    use objc2_foundation::NSData;
+    let data = NSData::with_bytes(wav);
+    let Some(sound) = NSSound::initWithData(NSSound::alloc(), &data) else { return };
+    if sound.play() {
+        let secs = (wav.len().saturating_sub(44)) as f32 / (RATE as f32 * 2.0);
+        std::thread::sleep(std::time::Duration::from_secs_f32(secs + 0.2));
+    }
+    drop(sound);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn os_play(_wav: &[u8]) {}

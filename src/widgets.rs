@@ -530,6 +530,7 @@ pub enum Icon {
     Pause,
     Reset,
     /// run the same timer again
+    #[cfg_attr(not(windows), allow(dead_code))]
     Repeat,
     /// focus cycle: a bullseye
     Focus,
@@ -737,18 +738,28 @@ pub fn digits_width(ui: &Ui, text: &str, font: FontId) -> f32 {
     text.chars().map(|ch| if ch == ':' { colon } else { cell }).sum::<f32>().max(1.0)
 }
 
-/// Draws a time string with tabular (fixed-cell) digits so it never jitters while counting.
-pub fn digits(ui: &Ui, center: Pos2, text: &str, font: FontId, color: Color32) {
+/// Per-character pieces of a tabular time string: (char, font, centre), as `digits` draws them.
+pub fn digit_parts(ui: &Ui, center: Pos2, text: &str, font: FontId) -> Vec<(String, FontId, Pos2)> {
     let p = ui.painter();
-    let cell = p.layout_no_wrap("0".into(), font.clone(), color).size();
-    let colon = p.layout_no_wrap(":".into(), font.clone(), color).size().x * 1.25;
+    let cell = p.layout_no_wrap("0".into(), font.clone(), Color32::WHITE).size();
+    let colon = p.layout_no_wrap(":".into(), font.clone(), Color32::WHITE).size().x * 1.25;
     let total: f32 = text.chars().map(|ch| if ch == ':' { colon } else { cell.x }).sum();
     let mut x = center.x - total * 0.5;
+    let mut out = Vec::with_capacity(text.len());
     for ch in text.chars() {
         let w = if ch == ':' { colon } else { cell.x };
         let dy = if ch == ':' { -cell.y * 0.06 } else { 0.0 };
-        p.text(Pos2::new(x + w * 0.5, center.y + dy), Align2::CENTER_CENTER, ch, font.clone(), color);
+        out.push((ch.to_string(), font.clone(), Pos2::new(x + w * 0.5, center.y + dy)));
         x += w;
+    }
+    out
+}
+
+/// Draws a time string with tabular (fixed-cell) digits so it never jitters while counting.
+pub fn digits(ui: &Ui, center: Pos2, text: &str, font: FontId, color: Color32) {
+    let p = ui.painter();
+    for (ch, f, at) in digit_parts(ui, center, text, font) {
+        p.text(at, Align2::CENTER_CENTER, ch, f, color);
     }
 }
 

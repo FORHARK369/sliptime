@@ -3,7 +3,7 @@ Usage: python tools/compose.py <preview-binary> <out-dir>"""
 import subprocess, sys, os, math
 from PIL import Image, ImageDraw, ImageFilter
 BIN, OUT = sys.argv[1], sys.argv[2]
-W, H = 4500, 1560
+W, H = 6000, 1720
 
 def wallpaper():
     img = Image.new("RGB", (W // 8, H // 8))
@@ -79,11 +79,14 @@ for glass, name in [(False, "standard"), (True, "glass")]:
     m2 = render("light", "mini", glass)
     m3 = render("dark", "mini-done", glass)
     m4 = render("light", "mini-faint", glass)
+    # mini clocks in a 2 x 2 grid; the finished one has its two droplets budding off below
     for i, (m, d) in enumerate([(m1, True), (m2, False), (m3, True), (m4, False)]):
-        place(canvas, wall, m, x, 240 + i * (m1.height + 110), d, glass, raw=True)
-        if i == 2:  # finished: the two droplets budding off below it
+        mx, my = x + (i % 2) * (m1.width + 90), 120 + (i // 2) * (m1.height + 90)
+        place(canvas, wall, m, mx, my, d, glass, raw=True)
+        if i == 2:
             dr = render("dark", "drops", glass)
-            canvas.alpha_composite(dr, (x + (m.width - dr.width) // 2, 240 + i * (m1.height + 110) + m.height))
-    canvas = canvas.crop((0, 0, x + m1.width + 120, H))
+            canvas.alpha_composite(dr, (mx + (m.width - dr.width) // 2, my + m.height))
+    x += 2 * m1.width + 90
+    canvas = canvas.crop((0, 0, x + 120, H))
     canvas.convert("RGB").resize((canvas.width // 2, canvas.height // 2), Image.LANCZOS).save(f"{OUT}/preview-{name}.png", optimize=True)
     print("wrote", name)

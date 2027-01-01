@@ -12,8 +12,11 @@ mod toast { #[derive(Clone)] pub struct Toast { pub title: String, pub body: Str
 #[path = "../../../src/raster.rs"] mod raster;
 #[path = "../../../src/damage.rs"] mod damage;
 #[path = "../../../src/menu.rs"] mod menu;
+#[path = "../../../src/sizing.rs"] mod sizing;
 #[path = "../../../src/drops.rs"] mod drops;
 #[path = "../../../src/icon.rs"] mod icon;
+#[path = "../../../src/halo.rs"] mod halo;
+#[path = "../../../src/nudge.rs"] mod nudge;
 
 use egui::*;
 use std::time::{Duration, Instant};
@@ -43,8 +46,9 @@ fn main() {
     let glassy = args.get(4).map(|s| s == "glass").unwrap_or(false);
     i18n::set_en(args.get(5).map(|s| s == "en").unwrap_or(false));
     if scene == "icon" {
-        // app icon source: `preview - icon out.png` (256 px, Windows default accent)
-        let (rgba, w, h) = icon::moon(256, [0, 120, 212]);
+        // app icon source: `preview - icon out.png` (256 px or ICON_PX, default blue accent)
+        let px = std::env::var("ICON_PX").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+        let (rgba, w, h) = icon::moon(px, [0, 120, 212]);
         let f = std::fs::File::create(&out).unwrap();
         let mut e = png::Encoder::new(std::io::BufWriter::new(f), w, h);
         e.set_color(png::ColorType::Rgba); e.set_depth(png::BitDepth::Eight);
@@ -60,7 +64,7 @@ fn main() {
     sleep.time = 2 * 60 + 1; sleep.enabled = true;
     if scene == "late" { use chrono::Timelike; let n = chrono::Local::now(); sleep.time = ((n.hour() * 60 + n.minute() + 1440 - 95) % 1440) as u32; }
     let h = timer::new(sleep);
-    let mut view = ui::View { h: h.clone(), tab: if scene == "sleep" || scene == "late" { 1 } else { 0 }, cd: [0, 25, 0], sleep, pal: theme::Pal::new(dark, glassy, accent), accent, translucent: true, style: glassy as usize, pinned: scene == "mini-run", full_size: vec2(380.0, 640.0), cycle_cfg: timer::CycleCfg::default(), focus_open: scene == "focus", opacity: std::env::var("PREVIEW_OPACITY").ok().and_then(|v| v.parse().ok()).unwrap_or(if scene == "mini-faint" { 0.06 } else { 0.85 }), big_opacity: 1.0, text_theme: 0, lang: 0, shadow: std::env::var("PREVIEW_SHADOW").map(|v| v != "0").unwrap_or(true), tint: std::env::var("PREVIEW_TINT").ok().and_then(|v| v.parse().ok()).unwrap_or(chrome::DEFAULT_TINT), unpass_done: true, pass_paused: false, switch_to: None, opacity_shown: -10.0, passthrough: false, context_menu: false, compact: false, edge_hot: false, ghost: false, typed: String::new(), typed_at: -10.0, zoom: 1.0 };
+    let mut view = ui::View { h: h.clone(), tab: if scene == "sleep" || scene == "late" { 1 } else { 0 }, cd: [0, 25, 0], sleep, pal: theme::Pal::new(dark, glassy, accent), accent, translucent: true, style: glassy as usize, pinned: scene == "mini-run", full_size: vec2(380.0, 640.0), cycle_cfg: timer::CycleCfg::default(), focus_open: scene == "focus", opacity: std::env::var("PREVIEW_OPACITY").ok().and_then(|v| v.parse().ok()).unwrap_or(if scene == "mini-faint" { 0.06 } else { 0.85 }), big_opacity: 1.0, text_theme: 0, lang: 0, shadow: std::env::var("PREVIEW_SHADOW").map(|v| v != "0").unwrap_or(true), tint: std::env::var("PREVIEW_TINT").ok().and_then(|v| v.parse().ok()).unwrap_or(chrome::DEFAULT_TINT), unpass_done: true, pass_paused: false, switch_to: None, opacity_shown: -10.0, passthrough: false, context_menu: false, compact: false, edge_hot: false, ghost: false, typed: String::new(), typed_at: -10.0, zoom: 1.0, nudge: true, pulse: std::env::var("PREVIEW_PULSE").ok().and_then(|v| v.parse::<f32>().ok()).map(|ph| Instant::now() - Duration::from_secs_f32(ph.clamp(0.0, 0.999) * nudge::PULSE_SECS)) };
     let total = Duration::from_secs(25 * 60);
     match scene.as_str() {
         "rest" => { let mut g = h.0.lock().unwrap(); g.countdown = timer::Countdown::Running { end: Instant::now() + Duration::from_secs(6 * 60 + 12), total: Duration::from_secs(600) }; g.cycle = Some(timer::Cycle { cfg: timer::CycleCfg::default(), round: 2, phase: timer::Phase::Rest }); }
@@ -70,7 +74,7 @@ fn main() {
         _ => {}
     }
     let ppp = 2.0;
-    let (lw, lh) = if scene == "mini-tiny" { (120.0, 40.0) } else if scene.starts_with("mini") { (chrome::MINI_SIZE.x, chrome::MINI_SIZE.y) } else { (380.0, 640.0) };
+    let (lw, lh) = if scene == "mini-tiny" { (120.0, 40.0) } else if scene.starts_with("mini") { let p = vec2(2.0, 2.0) * chrome::SHADOW_PAD; let s = match std::env::var("PREVIEW_MINI").as_deref() { Ok("min") => sizing::MINI_MIN + p, Ok("max") => vec2((sizing::mini_max_h() * 2.0).round(), sizing::mini_max_h()) + p, _ => sizing::mini_default(chrome::SHADOW_PAD) }; (s.x, s.y) } else { (380.0, 640.0) };
     let (lw, lh) = if scene.starts_with("mini") && !view.shadow { (lw - 2.0 * chrome::SHADOW_PAD, lh - 2.0 * chrome::SHADOW_PAD) } else { (lw, lh) };
     view.compact = scene.starts_with("mini");
     let (lw, lh) = match std::env::var("PREVIEW_SIZE").ok().and_then(|v| { let mut it = v.split('x').map(|x| x.parse::<f32>().ok()); Some((it.next()??, it.next()??)) }) { Some(s) => s, None => (lw, lh) };
@@ -82,7 +86,7 @@ fn main() {
     let t_end: f64 = std::env::var("PREVIEW_T").ok().and_then(|v| v.parse().ok()).unwrap_or(1.2);
     let side = match std::env::var("PREVIEW_SIDE").as_deref() { Ok("above") => drops::Side::Above, Ok("left") => drops::Side::Left, Ok("right") => drops::Side::Right, _ => drops::Side::Below };
     let mut dm = drops::Model { side, born: 0.0, closing: None, body: 0.85 };
-    let mut model = menu::Model { compact: true, visible: true, pinned: true, passthrough: false, autostart: true, style: glassy as usize, opacity: 0.72, big_opacity: 1.0, text_theme: 0, lang: 0, shadow: true, tint: chrome::DEFAULT_TINT, unpass_done: true, cd_secs: 25 * 60, focus_min: 45, break_min: chrome::BREAK_MIN, page: (scene == "menu-set") as usize };
+    let mut model = menu::Model { tray: scene == "menu-tray", compact: scene != "menu-tray", visible: true, pinned: true, passthrough: false, autostart: true, style: glassy as usize, opacity: 0.72, big_opacity: 1.0, text_theme: 0, lang: 0, shadow: true, tint: chrome::DEFAULT_TINT, unpass_done: true, nudge: true, cd_secs: 25 * 60, focus_min: 45, break_min: chrome::BREAK_MIN, wheel: [0.0; 3], update: match std::env::var("PREVIEW_UPD").as_deref() { Ok("checking") => menu::Upd::Checking, Ok("available") => menu::Upd::Available, Ok("down") => menu::Upd::Downloading(0.6), Ok("ok") => menu::Upd::UpToDate, Ok("error") => menu::Upd::Error, _ => menu::Upd::Idle }, auto_update: true, page: (scene == "menu-set") as usize };
     let (lw, lh) = if menu_scene { (menu::WIDTH, menu::height(&model)) } else { (lw, lh) };
     let (lw, lh) = if drops_scene { let s = drops::size(side); (s.x, s.y) } else { (lw, lh) };
     let mut r = raster::Raster::default();
@@ -180,6 +184,15 @@ fn main() {
         let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(lw, lh) / zf)), time: Some(now), max_texture_side: Some(atlas), ..Default::default() };
         if let Some(q) = ptr.map(|q| q / zf) {
             input.events.push(Event::PointerMoved(q));
+            // PREVIEW_WHEEL="n" wheel notches (or "n px" touchpad pixels) at the pointer, frames 5..
+            if let Ok(wv) = std::env::var("PREVIEW_WHEEL") {
+                let px = wv.ends_with("px");
+                let n: f32 = wv.trim_end_matches("px").trim().parse().unwrap_or(0.0);
+                if (5..10).contains(&frame) {
+                    let unit = if px { MouseWheelUnit::Point } else { MouseWheelUnit::Line };
+                    input.events.push(Event::MouseWheel { unit, delta: vec2(0.0, n / 5.0), phase: TouchPhase::Move, modifiers: Default::default(), source: MouseWheelSource::Unknown });
+                }
+            }
             if down && frame == 12 {
                 input.events.push(Event::PointerButton { pos: q, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
             }

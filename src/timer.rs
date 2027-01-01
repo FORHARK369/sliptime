@@ -148,11 +148,39 @@ pub struct Shared {
     pub ends: u64,
     /// the running plain countdown is a break (drawn in the rest colour)
     pub brk: bool,
+    /// when the countdown became Done, and whether it was a plain timer (not a break or cycle)
+    done_at: Option<(Instant, bool)>,
+    /// a finished plain timer returned to idle: its length, for the picker
+    pub reset_to: Option<Duration>,
     sleep_armed: Option<NaiveDateTime>,
     sleep_seen: SleepCfg,
 }
 
 pub type Handle = Arc<(Mutex<Shared>, Condvar)>;
+
+/// How long a finished countdown stays on its "done" face before returning to idle.
+pub const DONE_HOLD: Duration = Duration::from_secs(60);
+
+impl Shared {
+    fn finish(&mut self, total: Duration, now: Instant) {
+        self.done_at = Some((now, self.cycle.is_none() && !self.brk));
+        self.cycle = None;
+        self.countdown = Countdown::Done { total };
+    }
+
+    /// Leave the "done" face for idle, the timer's length ready to start again (no restart).
+    pub fn dismiss(&mut self) {
+        if let Countdown::Done { total } = self.countdown {
+            if self.done_at.is_none_or(|d| d.1) {
+                self.reset_to = Some(total);
+            }
+            self.countdown = Countdown::Idle;
+            self.cycle = None;
+            self.brk = false;
+        }
+        self.done_at = None;
+    }
+}
 
 pub fn new(sleep: SleepCfg) -> Handle {
     Arc::new((
@@ -165,6 +193,8 @@ pub fn new(sleep: SleepCfg) -> Handle {
             hwnd: 0,
             ends: 0,
             brk: false,
+            done_at: None,
+            reset_to: None,
             sleep_armed: None,
             sleep_seen: SleepCfg { enabled: !sleep.enabled, ..sleep }, // force arming on first pass
         }),
@@ -193,6 +223,17 @@ pub fn spawn_waker(h: Handle, ctx: egui::Context) {
                 let mut fire: Vec<toast::Toast> = Vec::new();
                 let mut chimes = 0u32;
 
+                // a finished countdown returns to idle on its own
+                match (g.countdown, g.done_at) {
+                    (Countdown::Done { .. }, Some((at, _))) if now_i >= at + DONE_HOLD => {
+                        g.dismiss();
+                        ctx.request_repaint();
+                    }
+                    (Countdown::Done { .. }, None) => g.done_at = Some((now_i, true)),
+                    (Countdown::Done { .. }, _) => {}
+                    _ => g.done_at = None,
+                }
+
                 // countdown
                 if let Countdown::Running { end, total } = g.countdown {
                     if now_i >= end {
@@ -207,6 +248,7 @@ pub fn spawn_waker(h: Handle, ctx: egui::Context) {
                                 let last = c.phase == Phase::Focus && c.cfg.rounds != 0 && c.round >= c.cfg.rounds;
                                 if last {
                                     g.cycle = None;
+                                    g.done_at = Some((now_i, false));
                                     g.countdown = Countdown::Done { total };
                                     if !late {
                                         chimes = chimes.max(3);
@@ -243,7 +285,7 @@ pub fn spawn_waker(h: Handle, ctx: egui::Context) {
                                 }
                             }
                             None => {
-                                g.countdown = Countdown::Done { total };
+                                g.finish(total, now_i);
                                 if !late {
                                     chimes = chimes.max(3);
                                 }
@@ -315,6 +357,9 @@ pub fn spawn_waker(h: Handle, ctx: egui::Context) {
                 let mut wait = Duration::from_secs(20);
                 if let Countdown::Running { end, .. } = g.countdown {
                     wait = wait.min(end.saturating_duration_since(now_i));
+                }
+                if let (Countdown::Done { .. }, Some((at, _))) = (g.countdown, g.done_at) {
+                    wait = wait.min((at + DONE_HOLD).saturating_duration_since(now_i));
                 }
                 if let Some(at) = g.sleep_armed {
                     let secs = (at - now).num_milliseconds().max(0) as u64;

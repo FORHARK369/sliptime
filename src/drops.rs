@@ -4,6 +4,9 @@
 //! themselves are drawn and every transparent pixel lets the mouse through.
 //! They pop out on a spring with a liquid neck that snaps, wait 10 s, then shrink back.
 
+// the droplet popup host is Windows-only; elsewhere only the drawing code is shared
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use crate::glass;
 use crate::theme::Pal;
 use crate::widgets::{self, lerp_color, Icon};
@@ -186,6 +189,34 @@ pub fn place(anchor: (i32, i32, i32, i32), work: (i32, i32, i32, i32), scale: f3
 
 #[cfg(windows)]
 pub use host::Host;
+#[cfg(not(windows))]
+#[allow(unused_imports)]
+pub use none::Host;
+
+/// No popup host on this platform: the finish actions stay on the full window.
+#[cfg(not(windows))]
+#[allow(dead_code)]
+mod none {
+    use super::Act;
+    use crate::theme::Pal;
+    use std::time::{Duration, Instant};
+
+    pub struct Host {
+        pub next: Option<Instant>,
+    }
+
+    impl Host {
+        pub fn open(_a: (i32, i32, i32, i32), _s: f32, _above: bool, _body: f32, _wake: impl Fn(Duration) + Send + Sync + 'static) -> Option<Host> {
+            None
+        }
+        pub fn moved(&mut self, _a: (i32, i32, i32, i32), _above: bool, _s: f32) {}
+        pub fn close(&mut self) {}
+        pub fn schedule(&mut self, _d: Duration) {}
+        pub fn frame(&mut self, _pal: &Pal) -> (Option<Act>, bool) {
+            (None, true)
+        }
+    }
+}
 
 #[cfg(windows)]
 mod host {
